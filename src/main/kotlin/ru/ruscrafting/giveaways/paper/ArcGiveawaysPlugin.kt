@@ -168,7 +168,7 @@ open class ArcGiveawaysPlugin : JavaPlugin() {
             closeDialog = dialogRuntime::close,
             escapeMode = escapePreference::mode,
             openDialog = { player, screen, reopen, onDismiss ->
-                dialogRuntime.open(
+                dialogRuntime.openInFlow(
                     player,
                     screen,
                     reopen,

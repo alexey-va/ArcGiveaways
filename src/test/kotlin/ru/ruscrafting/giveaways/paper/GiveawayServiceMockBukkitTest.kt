@@ -18,6 +18,7 @@ import ru.arc.core.BudgetedTaskQueue
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.PaperArcRuntime
 import ru.arc.core.Tasks
+import ru.arc.network.BackendServerId
 import ru.arc.paper.network.BackendTransfer
 import ru.arc.paper.runtime.PaperNativeCleanupServiceProvider
 import ru.arc.paper.network.BackendTransferResult
@@ -46,6 +47,60 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class GiveawayServiceMockBukkitTest : FunSpec({
+    test("a remote join dispatches without enrolling and a failed send retires its routed attempt") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("AwayHost")
+            val player = fixture.player("Traveler")
+            val record = fixture.openRecord(host, serverId = "survival")
+            fixture.repository.create(record).join()
+            fixture.start()
+            fixture.await("remote record") { fixture.service.activeRecords().any { it.id == record.id } }
+            fixture.repository.advertiseArrivalTickets("survival", fixture.nowMs + 60_000L).join()
+            fixture.service.join(player, record.id)
+            fixture.await("proxy dispatch") { fixture.transfers == listOf("survival") }
+            val key = RedisGiveawayRepository.PENDING_KEY
+            requireNotNull(fixture.redis.loadMapEntries(key, player.uniqueId.toString()).join().single())
+            fixture.repository.load(record.id).join()?.participants shouldBe emptyList()
+
+            fixture.transferResult = BackendTransferResult.SEND_FAILED
+            fixture.service.join(player, record.id)
+            fixture.await("failed dispatch cleanup") {
+                fixture.transfers.size == 2 && fixture.redis.loadMapEntries(key, player.uniqueId.toString()).join().single() == null
+            }
+            fixture.repository.load(record.id).join()?.participants shouldBe emptyList()
+        }
+    }
+
+    test("duplicate destination joins teleport the current player and enroll once after the host check") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("LocalHost")
+            val player = fixture.player("Traveler")
+            player.teleport(host.location.clone().add(200.0, 0.0, 0.0))
+            val record = fixture.openRecord(host)
+            fixture.repository.create(record).join()
+            fixture.start()
+            fixture.repository.advertiseArrivalTickets("spawn", fixture.nowMs + 60_000L).join()
+            fixture.repository.sendPendingJoin(
+                player.uniqueId, record.id, "survival", BackendServerId.of("spawn"), fixture.nowMs, fixture.nowMs + 10_000L,
+            ) { CompletableFuture.completedFuture(true) }.join() shouldBe true
+            fixture.service.onPlayerJoin(player)
+            fixture.service.onPlayerJoin(player)
+            fixture.await("receiver admission") { fixture.repository.load(record.id).join()?.participants?.size == 1 }
+            player.location shouldBe host.location
+            fixture.repository.load(record.id).join()?.participants?.single()?.playerId shouldBe player.uniqueId.toString()
+            fixture.redis.loadMapEntries(RedisGiveawayRepository.PENDING_KEY, player.uniqueId.toString()).join().single() shouldBe null
+
+            fixture.repository.sendPendingJoin(
+                host.uniqueId, record.id, "survival", BackendServerId.of("spawn"), fixture.nowMs, fixture.nowMs + 10_000L,
+            ) { CompletableFuture.completedFuture(true) }.join() shouldBe true
+            fixture.service.onPlayerJoin(host)
+            fixture.await("host rejected by giveaway rules after arrival") {
+                fixture.drainMessages(host::nextComponentMessage).any { "Ведущий не участвует" in it }
+            }
+            fixture.repository.load(record.id).join()?.participants?.single()?.playerId shouldBe player.uniqueId.toString()
+        }
+    }
+
     test("QA report completes asynchronously with the same native eligibility and no inventory effects") {
         withGiveawayFixture { fixture ->
             val host = fixture.player("Host")
@@ -697,6 +752,8 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
     val journalFaults = FailingInventoryJournalRepository(InventoryJournalStore(dataRoot))
     val backendDirectory: GiveawayBackendDirectory
     val service: GiveawayService
+    val transfers = mutableListOf<String>()
+    var transferResult = BackendTransferResult.SENT
     private val presentation = RecordingGiveawayPresentationPort()
     private val serializer = PlainTextComponentSerializer.plainText()
     private val storage = BoundedAsyncExecutor("giveaway-test-storage")
@@ -730,7 +787,7 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
             repository = repository,
             journalStore = journalFaults,
             itemNames = RussianItemNames(catalog, plugin.logger, presentation),
-            transfer = BackendTransfer { _, _ -> BackendTransferResult.SENT },
+            transfer = BackendTransfer { _, destination -> transfers += destination.value; transferResult },
             backendDirectory = backendDirectory,
             storage = storage,
             nativeWork = nativeWork,

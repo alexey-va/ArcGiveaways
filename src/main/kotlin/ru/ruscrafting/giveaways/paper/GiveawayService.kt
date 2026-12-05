@@ -34,7 +34,6 @@ import ru.ruscrafting.giveaways.network.GiveawayEventType
 import ru.ruscrafting.giveaways.network.GiveawayBackendDirectory
 import ru.ruscrafting.giveaways.network.GiveawayHostLeaseCoordinator
 import ru.ruscrafting.giveaways.network.HostClaimOutcome
-import ru.ruscrafting.giveaways.network.PendingJoin
 import ru.ruscrafting.giveaways.network.RedisGiveawayRepository
 import ru.ruscrafting.giveaways.network.RepositoryUpdate
 import java.security.SecureRandom
@@ -86,6 +85,8 @@ class GiveawayService(
         ITEM_CHANGED(MessageKey.MENU_ITEM_CHANGED, MessageKey.MENU_ERROR_ITEM_CHANGED),
     }
 
+    private val localBackend = BackendServerId.of(settings.serverId)
+    private val allowedOrigins = settings.allowedOrigins
     @Volatile private var engine = newEngine(settings)
     private val lifecycleTasks = LifecycleTaskScope()
     private val closed = AtomicBoolean()
@@ -153,7 +154,7 @@ class GiveawayService(
     fun start(): CompletableFuture<Unit> {
         val loaded = storage.submit {
             val records = journalStore.loadAll()
-            eventBus = repository.openEvents(originAllowed = settings.allowedOrigins::contains) { event, _ -> refresh(event) }
+            eventBus = repository.openEvents(originAllowed = allowedOrigins::contains) { event, _ -> refresh(event) }
             records
         }.get()
         loaded.forEach { record ->
@@ -695,15 +696,20 @@ class GiveawayService(
 
     fun onPlayerJoin(player: Player) {
         lifecycleTasks.runLater(40) {
+            if (!currentConnection(player)) return@runLater
             adoptHostedGiveaway(player)
-            repository.consumePendingJoin(player.uniqueId.toString(), clockMs()).onMain(
-                success = { pending -> if (pending != null) joinTransferred(player, pending.giveawayId) },
-                failure = { plugin.logger.warning("Could not consume pending giveaway join for ${player.uniqueId}") },
+            repository.consumePendingJoin(player.uniqueId, localBackend, allowedOrigins, clockMs) {
+                nativeWork.call({ !closed.get() }) { currentConnection(player) }
+            }.onMain(
+                success = { pending -> if (pending != null && currentConnection(player)) joinTransferred(player, pending.giveawayId) },
+                failure = { plugin.logger.warning("Could not consume pending giveaway join for ${player.uniqueId}: ${it.message}") },
                 lockedPlayer = player.uniqueId,
             )
             recoverFor(player)
         }
     }
+
+    private fun currentConnection(player: Player): Boolean = player.isOnline && plugin.server.getPlayer(player.uniqueId) === player
 
     fun onPlayerQuit(player: Player) {
         pvpNoticeAt.remove(player.uniqueId)
@@ -892,7 +898,7 @@ class GiveawayService(
         }
         val participant = GiveawayParticipant(player.uniqueId.toString(), player.name, clockMs())
         repository.update(record.id) { current ->
-            if (current.status != GiveawayStatus.OPEN || current.hostId == participant.playerId ||
+            if (current.status != GiveawayStatus.OPEN || current.serverId != localBackend.value || current.hostId == participant.playerId ||
                 current.participants.any { it.playerId == participant.playerId } ||
                 current.participants.size >= settings.maximumParticipants
             ) null else current.copy(participants = current.participants + participant)
@@ -907,7 +913,7 @@ class GiveawayService(
                     is RepositoryUpdate.Rejected -> {
                         val current = result.current
                         val key = when {
-                            current.status != GiveawayStatus.OPEN -> MessageKey.NOT_OPEN
+                            current.status != GiveawayStatus.OPEN || current.serverId != localBackend.value -> MessageKey.NOT_OPEN
                             current.hostId == participant.playerId -> MessageKey.HOST_CANNOT_JOIN
                             current.participants.any { it.playerId == participant.playerId } -> MessageKey.ALREADY_JOINED
                             current.participants.size >= settings.maximumParticipants -> MessageKey.FULL
@@ -925,10 +931,11 @@ class GiveawayService(
     private fun joinTransferred(player: Player, giveawayId: String) {
         repository.load(giveawayId).onMain(
             success = { record ->
+                if (!currentConnection(player)) return@onMain
                 val alreadyJoined = record?.participants?.any { it.playerId == player.uniqueId.toString() } == true
                 val canArrive = record?.status == GiveawayStatus.OPEN ||
                     (record?.status == GiveawayStatus.DRAWING && alreadyJoined)
-                if (record == null || !canArrive || record.serverId != settings.serverId) {
+                if (record == null || record.id != giveawayId || !canArrive || record.serverId != localBackend.value) {
                     player.sendMessage(locale.render(if (record == null) MessageKey.NOT_FOUND else MessageKey.NOT_OPEN, player))
                     return@onMain
                 }
@@ -939,6 +946,7 @@ class GiveawayService(
     }
 
     private fun teleportAndJoin(player: Player, record: GiveawayRecord) {
+        if (!currentConnection(player)) return
         if (record.hostId == player.uniqueId.toString()) {
             player.sendMessage(locale.render(MessageKey.HOST_CANNOT_JOIN, player))
             return
@@ -951,7 +959,8 @@ class GiveawayService(
         }
         travel.teleport(player, travel.arrivalNear(host)).onMain(
             success = { teleported ->
-                if (teleported && player.isOnline) {
+                if (!currentConnection(player)) return@onMain
+                if (teleported) {
                     if (record.participants.any { it.playerId == player.uniqueId.toString() }) {
                         player.sendMessage(locale.render(MessageKey.FOLLOW_ARRIVED, player))
                     } else {
@@ -968,20 +977,33 @@ class GiveawayService(
     }
 
     private fun transferForJoin(player: Player, record: GiveawayRecord) {
+        if (!currentConnection(player)) return
         if (!settings.crossServerEnabled || !settings.transferOnClick) {
             player.sendMessage(locale.render(MessageKey.NOT_OPEN, player))
             return
         }
-        val pending = PendingJoin(record.id, clockMs() + settings.pendingJoinSeconds * 1000L)
-        repository.savePendingJoin(player.uniqueId.toString(), pending).onMain(
-            success = {
-                player.sendMessage(locale.render(MessageKey.TRANSFERRING, player, values(
+        val now = clockMs()
+        repository.sendPendingJoin(
+            player.uniqueId, record.id, localBackend.value, BackendServerId.of(record.serverId),
+            now, now + settings.pendingJoinSeconds * 1_000L,
+        ) { ticket ->
+            nativeWork.call({ !closed.get() }) {
+                currentConnection(player) && ticket.isFresh(clockMs()) &&
+                    transfer.connect(player, ticket.destination) == BackendTransferResult.SENT
+            }
+        }.onMain(
+            success = { sent ->
+                if (!currentConnection(player)) return@onMain
+                if (sent) player.sendMessage(locale.render(MessageKey.TRANSFERRING, player, values(
                     "server", locale.serverName(record.serverId, player),
                     "radius", record.radius.toInt(),
                 )))
-                sendToServer(player, record.serverId)
+                else player.sendMessage(locale.render(MessageKey.TELEPORT_FAILED, player))
             },
-            failure = { player.sendMessage(locale.render(MessageKey.REDIS_UNAVAILABLE, player)) },
+            failure = {
+                plugin.logger.warning("Could not dispatch giveaway join for ${player.uniqueId} to ${record.serverId}: ${it.message}")
+                if (currentConnection(player)) player.sendMessage(locale.render(MessageKey.REDIS_UNAVAILABLE, player))
+            },
         )
     }
 
@@ -1673,7 +1695,9 @@ class GiveawayService(
     }
 
     private fun heartbeatPresence() {
-        backendDirectory.heartbeat().whenComplete { _, failure ->
+        backendDirectory.heartbeat().thenCompose {
+            repository.advertiseArrivalTickets(localBackend.value, clockMs() + settings.presenceLeaseSeconds * 1_000L)
+        }.whenComplete { _, failure ->
             if (failure == null) {
                 presenceFailureLogged.set(false)
             } else if (presenceFailureLogged.compareAndSet(false, true)) {

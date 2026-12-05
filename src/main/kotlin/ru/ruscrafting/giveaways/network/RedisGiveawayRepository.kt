@@ -1,13 +1,14 @@
 package ru.ruscrafting.giveaways.network
 
 import com.google.gson.Gson
+import ru.arc.network.BackendServerId
 import ru.arc.redis.RedisOperations
+import ru.arc.redis.network.RedisArrivalTicket
 import ru.arc.redis.network.RedisReplayPolicy
 import ru.arc.redis.network.ValidatedRedisTopic
 import ru.arc.redis.safety.BoundedJsonCodec
 import ru.arc.redis.safety.JsonObjectContract
 import ru.arc.redis.safety.JsonResourceBounds
-import ru.arc.redis.safety.RedisHashConsumeResult
 import ru.arc.redis.safety.RedisHashDecision
 import ru.arc.redis.safety.RedisHashUpdateResult
 import ru.arc.redis.safety.RedisHashUpdater
@@ -31,6 +32,15 @@ data class GiveawayWireEvent(
 data class PendingJoin(
     val giveawayId: String,
     val expiresAtMs: Long,
+    val route: PendingJoinRoute? = null,
+)
+
+data class PendingJoinRoute(
+    val playerId: String,
+    val origin: String,
+    val destination: String,
+    val nonce: String,
+    val issuedAtMs: Long,
 )
 
 sealed interface RepositoryUpdate {
@@ -65,7 +75,11 @@ class RedisGiveawayRepository(
     private val pendingCodec = BoundedJsonCodec(
         gson = gson,
         type = PendingJoin::class.java,
-        rootContract = JsonObjectContract(PENDING_FIELDS),
+        rootContract = JsonObjectContract(
+            allowedFields = PENDING_FIELDS + "route",
+            requiredFields = PENDING_FIELDS,
+            fieldContracts = mapOf("route" to JsonObjectContract(setOf("playerId", "origin", "destination", "nonce", "issuedAtMs"))),
+        ),
         bounds = JsonResourceBounds(512, maxContainerEntries = 8, maxTotalNodes = 16),
         validate = ::validatePending,
     )
@@ -80,7 +94,6 @@ class RedisGiveawayRepository(
         validate = ::validateEvent,
     )
     private val records = RedisHashUpdater(redis, RECORDS_KEY, recordCodec, MAX_CAS_ATTEMPTS)
-    private val pending = RedisHashUpdater(redis, PENDING_KEY, pendingCodec, MAX_CAS_ATTEMPTS)
     private val eventTopic = AtomicReference<ValidatedRedisTopic<GiveawayWireEvent>?>(null)
     private val eventTopicLock = Any()
 
@@ -182,16 +195,67 @@ class RedisGiveawayRepository(
     fun releaseHost(hostId: String, giveawayId: String): CompletableFuture<Boolean> =
         redis.compareAndSetMapEntry(HOSTS_KEY, canonicalUuid(hostId, "host"), canonicalUuid(giveawayId, "giveaway"), null)
 
-    fun savePendingJoin(playerId: String, pending: PendingJoin): CompletableFuture<*> =
-        redis.saveMapEntries(PENDING_KEY, canonicalUuid(playerId, "player"), pendingCodec.encode(pending))
+    /** Old readers only query UUID fields. Advertisements never represent a player action. */
+    fun advertiseArrivalTickets(backend: String, untilMs: Long): CompletableFuture<*> =
+        redis.saveMapEntries(PENDING_KEY, capabilityField(BackendServerId.of(backend)), untilMs.toString())
 
-    fun consumePendingJoin(playerId: String, nowMs: Long): CompletableFuture<PendingJoin?> =
-        pending.consume(canonicalUuid(playerId, "player")).thenApply { result ->
-            when (result) {
-                is RedisHashConsumeResult.Consumed -> result.value.takeIf { it.expiresAtMs >= nowMs }
-                is RedisHashConsumeResult.Rejected, is RedisHashConsumeResult.Contended -> null
+    fun sendPendingJoin(
+        playerId: UUID,
+        giveawayId: String,
+        origin: String,
+        destination: BackendServerId,
+        issuedAtMs: Long,
+        expiresAtMs: Long,
+        dispatch: (RedisArrivalTicket) -> CompletableFuture<Boolean>,
+    ): CompletableFuture<Boolean> {
+        val field = playerId.toString()
+        return redis.loadMapEntries(PENDING_KEY, field, capabilityField(destination)).thenCompose { (previous, capability) ->
+            val until = capability?.toLongOrNull()
+            val route = if (until != null && until > issuedAtMs && until - issuedAtMs <= MAX_CAPABILITY_LEASE_MS) {
+                PendingJoinRoute(field, origin, destination.value, UUID.randomUUID().toString(), issuedAtMs)
+            } else null
+            val raw = pendingCodec.encode(PendingJoin(giveawayId, expiresAtMs, route))
+            val ticket = RedisArrivalTicket(redis, PENDING_KEY, playerId, destination, issuedAtMs, expiresAtMs, raw)
+            ticket.issue(previous).thenCompose { saved ->
+                when {
+                    !saved -> CompletableFuture.completedFuture(false)
+                    // Legacy writers can produce identical bytes. Let their deadline fence a failed dispatch.
+                    route == null -> dispatch(ticket)
+                    else -> ticket.send { dispatch(ticket) }
+                }
             }
         }
+    }
+
+    fun consumePendingJoin(
+        playerId: UUID,
+        localBackend: BackendServerId,
+        allowedOrigins: Set<String>,
+        clockMs: () -> Long,
+        currentConnection: () -> CompletableFuture<Boolean>,
+    ): CompletableFuture<PendingJoin?> = redis.loadMapEntries(PENDING_KEY, playerId.toString()).thenCompose { values ->
+        val raw = values.single() ?: return@thenCompose CompletableFuture.completedFuture(null)
+        val pending = pendingCodec.decode(raw)
+        val route = pending.route
+        fun claim(owner: UUID, destination: String, issuedAtMs: Long): CompletableFuture<PendingJoin?> {
+            val ticket = RedisArrivalTicket(redis, PENDING_KEY, owner, BackendServerId.of(destination), issuedAtMs, pending.expiresAtMs, raw)
+            return ticket.consume(playerId, localBackend, clockMs, currentConnection).thenApply { consumed -> pending.takeIf { consumed } }
+        }
+        if (route != null) {
+            if (route.origin !in allowedOrigins) CompletableFuture.completedFuture(null)
+            else claim(UUID.fromString(route.playerId), route.destination, route.issuedAtMs)
+        } else {
+            // A v1 sender supplied only the giveaway id. Resolve its actual host before claiming its exact row.
+            load(pending.giveawayId).thenCompose { record ->
+                if (record != null && record.id == pending.giveawayId) claim(playerId, record.serverId, (pending.expiresAtMs - MAX_PENDING_MS).coerceAtLeast(0L))
+                else if (pending.expiresAtMs < clockMs()) {
+                    redis.compareAndSetMapEntry(PENDING_KEY, playerId.toString(), raw, null).thenApply { null }
+                } else CompletableFuture.completedFuture(null)
+            }
+        }
+    }
+
+    private fun capabilityField(backend: BackendServerId): String = "arrival-v2:${backend.value}"
 
     private fun publish(
         type: GiveawayEventType,
@@ -210,6 +274,15 @@ class RedisGiveawayRepository(
     private fun validatePending(value: PendingJoin) {
         canonicalUuid(value.giveawayId, "pending giveaway")
         require(value.expiresAtMs > 0L) { "Pending join expiry is invalid" }
+        value.route?.let { route ->
+            canonicalUuid(route.playerId, "pending player")
+            canonicalUuid(route.nonce, "pending attempt")
+            BackendServerId.of(route.origin)
+            BackendServerId.of(route.destination)
+            require(route.issuedAtMs in 1 until value.expiresAtMs && value.expiresAtMs - route.issuedAtMs <= MAX_PENDING_MS) {
+                "Pending join lifetime is invalid"
+            }
+        }
     }
 
     private fun validateEvent(value: GiveawayWireEvent) {
@@ -231,6 +304,8 @@ class RedisGiveawayRepository(
         const val EVENT_CHANNEL = "arc:giveaways:v1:events"
         private const val MAX_RECORD_CHARS = 1_600_000
         private const val MAX_CAS_ATTEMPTS = 12
+        private const val MAX_PENDING_MS = 300_000L
+        private const val MAX_CAPABILITY_LEASE_MS = 120_000L
         private const val EVENT_DEDUPLICATION_MS = 10L * 60L * 1_000L
         private const val MAX_SEEN_EVENTS = 10_000
         private val PENDING_FIELDS = setOf("giveawayId", "expiresAtMs")

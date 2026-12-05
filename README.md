@@ -13,6 +13,10 @@ a stale giveaway claim. When the host changes backends, the giveaway and its
 countdown pause during transit, migrate to the new backend, and give every
 registered participant an urgent one-click route back to the host.
 
+Cross-backend joins use `RedisArrivalTicket`. The destination checks the
+player's current connection before claiming the exact pending join attempt.
+[Redis giveaway repository](src/main/kotlin/ru/ruscrafting/giveaways/network/RedisGiveawayRepository.kt)
+
 The host is surrounded by a rotating three-axis particle atom and a geometric
 crown with recurring fireworks. The final countdown becomes a pulsing rainbow
 star with stacked rings, winner selection renders a triple helix with orbiting
@@ -51,9 +55,10 @@ For a focused change, run the relevant unit test explicitly, for example
 verification, including the Redis/Testcontainers integration suite, is opt-in
 and normally runs in CI.
 
-The deployable artifact is `build/libs/ArcGiveaways-0.1.24.jar`.
+The deployable artifact is `build/libs/ArcGiveaways-<version>.jar`. See the
+[plugin version](build.gradle.kts) and [arc-core pin](arc-core-consumer.toml).
 
-Native menus use the ArcCore 2.7.69 shared dialog history. Commands start a
+Native menus use the shared ArcCore dialog history. Commands start a
 new flow; Back returns to the actual prior screen and preserves amount drafts.
 Only the saved `arc-menu-escape=close` preference closes the complete flow.
 Confirmations keep the selected prize and revalidate it immediately before

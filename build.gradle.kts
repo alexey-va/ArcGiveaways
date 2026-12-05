@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.1.34"
+version = "0.1.35"
 description = "Cross-server proximity giveaways for RusCrafting"
 
 val integrationTestSourceSet = sourceSets.create("integrationTest") {
@@ -71,13 +71,13 @@ kotlin { jvmToolchain(25) }
 
 dependencies {
     implementation(kotlin("stdlib"))
-    implementation("ru.ruscrafting.arc:arc-core:2.7.69")
-    implementation("ru.ruscrafting.arc:arc-core-logging:2.7.69")
-    implementation("ru.ruscrafting.arc:arc-core-paper:2.7.69")
-    implementation("ru.ruscrafting.arc:arc-core-menu:2.7.69")
-    implementation("ru.ruscrafting.arc:arc-core-paper-menu:2.7.69")
-    implementation("ru.ruscrafting.arc:arc-core-redis:2.7.69")
-    compileOnly("ru.ruscrafting.arc:arc-core-paper-api:2.7.69")
+    implementation("ru.ruscrafting.arc:arc-core:2.7.90")
+    implementation("ru.ruscrafting.arc:arc-core-logging:2.7.90")
+    implementation("ru.ruscrafting.arc:arc-core-paper:2.7.90")
+    implementation("ru.ruscrafting.arc:arc-core-menu:2.7.90")
+    implementation("ru.ruscrafting.arc:arc-core-paper-menu:2.7.90")
+    implementation("ru.ruscrafting.arc:arc-core-redis:2.7.90")
+    compileOnly("ru.ruscrafting.arc:arc-core-paper-api:2.7.90")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
@@ -86,12 +86,12 @@ dependencies {
     testImplementation("io.kotest:kotest-runner-junit5:6.0.7")
     testImplementation("io.kotest:kotest-assertions-core:6.0.7")
     testImplementation("io.mockk:mockk:1.14.7")
-    testImplementation("ru.ruscrafting.arc:arc-core-paper-testing:2.7.69")
-    testImplementation("ru.ruscrafting.arc:arc-core-paper-api:2.7.69")
-    testImplementation("ru.ruscrafting.arc:arc-core-testing:2.7.69")
+    testImplementation("ru.ruscrafting.arc:arc-core-paper-testing:2.7.90")
+    testImplementation("ru.ruscrafting.arc:arc-core-paper-api:2.7.90")
+    testImplementation("ru.ruscrafting.arc:arc-core-testing:2.7.90")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     "integrationTestImplementation"(sourceSets.test.get().output)
-    "integrationTestImplementation"("ru.ruscrafting.arc:arc-core-integration-testing:2.7.69")
+    "integrationTestImplementation"("ru.ruscrafting.arc:arc-core-integration-testing:2.7.90")
     configurations["integrationTestImplementation"].extendsFrom(configurations["testImplementation"])
     configurations["integrationTestRuntimeOnly"].extendsFrom(configurations["testRuntimeOnly"])
 }
@@ -127,6 +127,9 @@ tasks {
         exclude("ru/arc/paper/redis/SharedPaperRedisService*.class")
         exclude("ru/arc/paper/metrics/PaperArcMetricsProvider*.class")
         exclude("ru/arc/paper/packet/PaperVisualPacketRuntime*.class")
+        exclude("ru/arc/paper/display/PaperDisplayPassengerServiceProvider*.class")
+        exclude("ru/arc/paper/scene/PaperSceneObservationServiceProvider*.class")
+        exclude("ru/arc/paper/scene/PaperSceneEntityInfoServiceProvider*.class")
         exclude("ru/arc/paper/runtime/PaperNativeCleanupServiceProvider*.class")
         exclude("ru/arc/paper/api/**")
     }
