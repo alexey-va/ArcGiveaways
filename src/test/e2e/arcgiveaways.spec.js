@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test, expect, waitUntil } from '@drownek/plugwright';
 
 async function startGiveaway(player, signal) {
@@ -22,6 +23,25 @@ async function startGiveaway(player, signal) {
 
 function diamonds(player) {
   return player.bot.inventory.items().filter(item => item.name === 'diamond').reduce((sum, item) => sum + item.count, 0);
+}
+
+async function assertRefundSettled(host, visitor, signal) {
+  // The inventory update can arrive before the terminal Redis acknowledgement.
+  const deadline = Date.now() + 10_000;
+  const response = /No prize or refund is pending\.$|Checking the pending delivery…$/;
+  while (Date.now() < deadline) {
+    const since = host.getMessageBufferIndex();
+    host.chat('/giveaway claim');
+    await expect(host).toHaveReceivedMessage(response, { since, timeout: deadline - Date.now() });
+    assert.equal(diamonds(host), 1);
+    assert.equal(diamonds(visitor), 0);
+    const reply = host.messageBuffer.slice(since).find(message => response.test(message));
+    if (reply.endsWith('No prize or refund is pending.')) return;
+    assert.ok(reply.endsWith('Checking the pending delivery…'));
+    if (deadline - Date.now() <= 250) break;
+    await delay(250, undefined, { signal });
+  }
+  assert.fail('Refund did not settle within 10 seconds');
 }
 
 async function activeId(player) {
@@ -63,10 +83,7 @@ test('another player cannot cancel escrow; owner cancellation and repeat claim r
   await waitUntil(() => diamonds(player) === 1, { signal });
   player.chat(`/giveaway cancel ${id}`);
   await expect(player).toHaveReceivedMessage('Registration for this giveaway is already closed.');
-  player.chat('/giveaway claim');
-  await expect(player).toHaveReceivedMessage('No prize or refund is pending.');
-  assert.equal(diamonds(player), 1);
-  assert.equal(diamonds(intruder), 0);
+  await assertRefundSettled(player, intruder, signal);
 });
 
 test('the only eligible participant wins and cannot claim the delivered prize twice', async ({ player, createPlayer, signal }) => {

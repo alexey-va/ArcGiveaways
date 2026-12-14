@@ -7,9 +7,11 @@ import net.kyori.adventure.text.event.HoverEvent
 import net.kyori.adventure.title.Title
 import org.bukkit.Bukkit
 import org.bukkit.Location
+import org.bukkit.NamespacedKey
 import org.bukkit.command.CommandSender
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
+import org.bukkit.persistence.PersistentDataType
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.BoundedAsyncExecutor
@@ -86,6 +88,8 @@ class GiveawayService(
     }
 
     private val localBackend = BackendServerId.of(settings.serverId)
+    private val receiptsKey = NamespacedKey(plugin, "delivery_receipts/${localBackend.value}")
+    private val receiptsType = PersistentDataType.LIST.strings()
     private val allowedOrigins = settings.allowedOrigins
     @Volatile private var engine = newEngine(settings)
     private val lifecycleTasks = LifecycleTaskScope()
@@ -697,6 +701,7 @@ class GiveawayService(
     fun onPlayerJoin(player: Player) {
         lifecycleTasks.runLater(40) {
             if (!currentConnection(player)) return@runLater
+            clearSettledReceipts(player)
             adoptHostedGiveaway(player)
             repository.consumePendingJoin(player.uniqueId, localBackend, allowedOrigins, clockMs) {
                 nativeWork.call({ !closed.get() }) { currentConnection(player) }
@@ -1086,8 +1091,10 @@ class GiveawayService(
         )
     }
 
-    private fun attemptPending(record: GiveawayRecord) {
-        if (record.serverId != settings.serverId) return
+    private fun attemptPending(selected: GiveawayRecord) {
+        // A queued claim can outlive both the original delivery and its inventory journal.
+        val record = cache[selected.id] ?: return
+        if (record.revision != selected.revision || record.status != selected.status || record.serverId != settings.serverId) return
         val (playerId, kind) = when (record.status) {
             GiveawayStatus.AWAITING_DELIVERY -> record.winner?.playerId to JournalKind.PRIZE
             GiveawayStatus.AWAITING_REFUND -> record.hostId to JournalKind.REFUND
@@ -1096,8 +1103,15 @@ class GiveawayService(
         val uuid = runCatching { UUID.fromString(playerId) }.getOrNull() ?: return
         val player = Bukkit.getPlayer(uuid)?.takeIf { it.isOnline } ?: return
         val key = journalKey(record.id, kind)
-        if (!inventoryLocks.add(uuid)) return
+        if (uuid in inventoryLocks) return
         val existing = journals[key]
+        // A conflicted journal must not take the player's fence on every tick and starve other prizes.
+        // The queued continuation checks the slots again before any mutation.
+        if (existing != null && InventoryPlan.from(existing.changes).state(player) == PlanState.AMBIGUOUS) {
+            reportAmbiguous(existing, key)
+            return
+        }
+        if (!inventoryLocks.add(uuid)) return
         val prepared = if (existing != null) CompletableFuture.completedFuture(existing) else {
             val item = restoreItem(record.item)
             val capture = item?.let { InventoryPlan.delivery(player, it) }
@@ -1124,6 +1138,7 @@ class GiveawayService(
         }.onMain(
             success = { applied ->
                 journals[key] = applied
+                Bukkit.getPlayer(uuid)?.let(::clearSettledReceipts)
                 finalizeDelivery(record, player, kind, applied)
             },
             failure = { failure ->
@@ -1134,28 +1149,68 @@ class GiveawayService(
         )
     }
 
+    // One entry per outstanding delivery, scoped to this backend. Never tag or search the items themselves.
+    private fun InventoryJournalRecord.receipt(): String = "${journalKey(giveawayId, kind)}/$createdAtMs"
+
+    private fun receipts(player: Player): List<String> =
+        player.persistentDataContainer.get(receiptsKey, receiptsType).orEmpty()
+
+    private fun persistInventory(player: Player, journal: InventoryJournalRecord) {
+        if (journal.kind != JournalKind.ESCROW) {
+            val pending = receipts(player)
+            val receipt = journal.receipt()
+            if (receipt !in pending) player.persistentDataContainer.set(receiptsKey, receiptsType, pending + receipt)
+        }
+        playerData.persist(player)
+    }
+
+    // The last saved profile may still include a receipt cleared in memory after APPLIED was committed.
+    private fun clearSettledReceipts(player: Player) {
+        val saved = receipts(player)
+        if (saved.isEmpty()) return
+        val pending = saved.filter { receipt ->
+            val journal = journals[receipt.substringBefore('/')]
+            journal != null && journal.status == JournalStatus.PREPARED && journal.kind != JournalKind.ESCROW &&
+                journal.playerId == player.uniqueId.toString() && journal.receipt() == receipt
+        }
+        if (pending.isEmpty()) player.persistentDataContainer.remove(receiptsKey)
+        else if (pending.size != saved.size) player.persistentDataContainer.set(receiptsKey, receiptsType, pending)
+    }
+
+    private fun reportAmbiguous(journal: InventoryJournalRecord, key: String) {
+        if (recoveryIncidents.markAmbiguous(key)) {
+            plugin.logger.severe("Ambiguous ${journal.kind} inventory journal for giveaway ${journal.giveawayId}; refusing blind retry")
+        }
+    }
+
     /** Caller holds the player's inventory fence until all native and durable stages settle. */
     private fun convergeJournal(journal: InventoryJournalRecord, player: Player): CompletableFuture<InventoryJournalRecord> {
-        check(player.isOnline) { "Journal owner is offline" }
+        if (!currentConnection(player) || journal.playerId != player.uniqueId.toString()) {
+            return CompletableFuture.failedFuture(IllegalStateException("Journal owner changed"))
+        }
         val key = journalKey(journal.giveawayId, journal.kind)
         val plan = InventoryPlan.from(journal.changes)
-        return when (plan.state(player)) {
-            PlanState.BEFORE -> {
-                recoveryIncidents.clear(key)
-                persistThenApply(journal, plan, player)
-            }
-            PlanState.AFTER -> {
-                recoveryIncidents.clear(key)
-                if (journal.status == JournalStatus.APPLIED) CompletableFuture.completedFuture(journal)
-                else storage.submit { journalStore.write(journal.copy(status = JournalStatus.APPLIED)) }
-            }
-            PlanState.AMBIGUOUS -> {
-                if (recoveryIncidents.markAmbiguous(key)) {
-                    plugin.logger.severe("Ambiguous ${journal.kind} inventory journal for giveaway ${journal.giveawayId}; refusing blind retry")
-                }
-                CompletableFuture.failedFuture(IllegalStateException("Inventory journal does not match before or after state"))
+        val state = plan.state(player)
+        if (state == PlanState.AMBIGUOUS) {
+            reportAmbiguous(journal, key)
+            return CompletableFuture.failedFuture(IllegalStateException("Inventory journal does not match before or after state"))
+        }
+        recoveryIncidents.clear(key)
+        if (state == PlanState.BEFORE) {
+            // Moving a granted item can restore the old slots even before the APPLIED write succeeds.
+            if (journal.kind == JournalKind.ESCROW ||
+                (journal.status == JournalStatus.PREPARED && journal.receipt() !in receipts(player))) {
+                return persistThenApply(journal, plan, player)
             }
         }
+        if (journal.status == JournalStatus.APPLIED) return CompletableFuture.completedFuture(journal)
+        try {
+            persistInventory(player, journal)
+            check(plan.state(player) == state) { "Inventory changed during recovery save" }
+        } catch (failure: Exception) {
+            return CompletableFuture.failedFuture(failure)
+        }
+        return storage.submit { journalStore.write(journal.copy(status = JournalStatus.APPLIED)) }
     }
 
     private fun finalizeDelivery(
@@ -2032,10 +2087,14 @@ class GiveawayService(
         player: Player,
     ): CompletableFuture<InventoryJournalRecord> = inventoryRecovery.commitThenMutate(journal) { committed ->
         nativeWork.call({ !closed.get() }) {
-            check(player.isOnline) { "Journal owner is offline" }
+            check(currentConnection(player)) { "Journal owner is offline" }
             check(plan.state(player) == PlanState.BEFORE) { "Inventory changed before committed journal mutation" }
             // At most 36 slots form one inventory transaction. saveData is a native indivisible durability boundary.
-            check(plan.apply(player, playerData)) { "Committed inventory journal mutation did not verify" }
+            val persistence = if (committed.kind == JournalKind.ESCROW) playerData else GiveawayPlayerDataPersistence { owner ->
+                check(plan.state(owner) == PlanState.AFTER) { "Delivery slots did not change as expected" }
+                persistInventory(owner, committed)
+            }
+            check(plan.apply(player, persistence)) { "Committed inventory journal mutation did not verify" }
             committed.copy(status = JournalStatus.APPLIED)
         }.thenCompose { applied -> storage.submit { journalStore.write(applied) } }
     }.thenApply { it.mutation }

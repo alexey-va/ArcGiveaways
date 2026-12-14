@@ -8,9 +8,12 @@ import net.kyori.adventure.title.Title
 import org.bukkit.Bukkit
 import org.bukkit.Location
 import org.bukkit.Material
+import org.bukkit.NamespacedKey
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerSwapHandItemsEvent
 import org.bukkit.inventory.ItemStack
+import org.bukkit.persistence.PersistentDataType
+import org.mockbukkit.mockbukkit.entity.PlayerMock
 import org.opentest4j.TestAbortedException
 import ru.arc.config.ConfigManager
 import ru.arc.core.BoundedAsyncExecutor
@@ -45,6 +48,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+
+private enum class DeliveryFailure { PLAYER_SAVE, APPLIED_WRITE, TERMINAL_CAS }
 
 class GiveawayServiceMockBukkitTest : FunSpec({
     test("a remote join dispatches without enrolling and a failed send retires its routed attempt") {
@@ -592,6 +597,91 @@ class GiveawayServiceMockBukkitTest : FunSpec({
         }
     }
 
+    test("a delayed claim selected during cancellation cannot refund the host a second time") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("Host")
+            val visitor = fixture.player("Visitor")
+            host.inventory.setItemInMainHand(ItemStack.of(Material.DIAMOND, 1))
+            fixture.start()
+            fixture.service.startGiveaway(host, 1)
+            fixture.await("open giveaway after escrow") {
+                fixture.service.activeRecords().singleOrNull()?.status == GiveawayStatus.OPEN &&
+                    !fixture.service.isInventoryLocked(host.uniqueId)
+            }
+            val id = fixture.service.activeRecords().single().id
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture.journalFaults.preparedWriteGate = entered to release
+            val selected = try {
+                fixture.service.cancel(host, id)
+                fixture.await("pending refund before the inventory write") { entered.count == 0L }
+                fixture.service.claim(host)
+                fixture.await("claim observes the pending refund") {
+                    fixture.drainMessages(host::nextComponentMessage).any { "Проверяем ожидающую доставку" in it }
+                }
+                requireNotNull(fixture.repository.load(id).join()).also {
+                    it.status shouldBe GiveawayStatus.AWAITING_REFUND
+                }
+            } finally { release.countDown() }
+
+            fixture.await("cancelled record and retired refund journal") {
+                fixture.repository.load(id).join()?.status == GiveawayStatus.CANCELLED &&
+                    fixture.service.recoveryBacklog() == 0 && !fixture.service.isInventoryLocked(host.uniqueId)
+            }
+            fixture.diamonds(host) shouldBe 1
+            val writes = fixture.journalFaults.preparedWrites.get()
+            fixture.replayDeferredDelivery(selected)
+            fixture.await("delayed attempt to settle") { !fixture.service.isInventoryLocked(host.uniqueId) }
+            fixture.diamonds(host) shouldBe 1
+            fixture.diamonds(visitor) shouldBe 0
+            fixture.journalFaults.preparedWrites.get() shouldBe writes
+            fixture.service.claim(host)
+            fixture.await("no refund remains for a repeat claim") {
+                fixture.drainMessages(host::nextComponentMessage).any { "Нет ожидающих призов или возвратов" in it }
+            }
+            fixture.diamonds(host) shouldBe 1
+            fixture.diamonds(visitor) shouldBe 0
+        }
+    }
+
+    test("only the current pending revision can deliver and a legitimate claim still works") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("Host")
+            val winner = fixture.player("Winner")
+            val opened = fixture.openRecord(host, listOf(winner))
+            val pending = opened.copy(revision = 2, status = GiveawayStatus.AWAITING_DELIVERY,
+                drawingCandidates = opened.participants, winner = opened.participants.single()).validated()
+            winner.inventory.storageContents = Array(36) { ItemStack.of(Material.DIRT, 64) }
+            fixture.repository.create(pending).join() shouldBe true
+            fixture.start()
+            fixture.await("full inventory leaves the prize pending") {
+                fixture.drainMessages(winner::nextComponentMessage).any { "Освободите место в инвентаре" in it }
+            }
+            winner.inventory.clear()
+
+            fixture.replayDeferredDelivery(pending.copy(id = UUID.randomUUID().toString()))
+            fixture.service.isInventoryLocked(winner.uniqueId) shouldBe false
+            fixture.replayDeferredDelivery(pending.copy(revision = 1))
+            fixture.service.isInventoryLocked(winner.uniqueId) shouldBe false
+            fixture.replayDeferredDelivery(pending.copy(status = GiveawayStatus.AWAITING_REFUND))
+            fixture.service.isInventoryLocked(host.uniqueId) shouldBe false
+            fixture.service.isInventoryLocked(winner.uniqueId) shouldBe false
+
+            fixture.service.claim(winner)
+            fixture.await("current claim to finish") {
+                fixture.repository.load(pending.id).join()?.status == GiveawayStatus.COMPLETED &&
+                    fixture.service.recoveryBacklog() == 0 && !fixture.service.isInventoryLocked(winner.uniqueId)
+            }
+            fixture.diamonds(winner) shouldBe 1
+            fixture.service.claim(winner)
+            fixture.await("no new claim after delivery") {
+                fixture.drainMessages(winner::nextComponentMessage).any { "Нет ожидающих призов или возвратов" in it }
+            }
+            fixture.diamonds(winner) shouldBe 1
+            fixture.diamonds(host) shouldBe 0
+        }
+    }
+
     test("an unknown terminal Redis outcome retires the applied prize without issuing it twice") {
         withGiveawayFixture { fixture ->
             val host = fixture.player("Host")
@@ -609,8 +699,205 @@ class GiveawayServiceMockBukkitTest : FunSpec({
             }
             fixture.redisFaults.terminalFailures shouldBe 1
             winner.inventory.storageContents.filterNotNull().sumOf { it.amount } shouldBe 1
+            fixture.await("winner inventory unlocked") { !fixture.service.isInventoryLocked(winner.uniqueId) }
+            fixture.replayDeferredDelivery(pending)
+            fixture.await("delayed prize attempt to settle") { !fixture.service.isInventoryLocked(winner.uniqueId) }
+            fixture.service.claim(winner)
+            fixture.await("no prize remains for a repeat claim") {
+                fixture.drainMessages(winner::nextComponentMessage).any { "Нет ожидающих призов или возвратов" in it }
+            }
             fixture.paper.performTicks(120)
             winner.inventory.storageContents.filterNotNull().sumOf { it.amount } shouldBe 1
+            fixture.diamonds(host) shouldBe 0
+        }
+    }
+
+    for (prize in listOf(true, false)) for (restart in listOf(false, true)) {
+        val kind = if (prize) JournalKind.PRIZE else JournalKind.REFUND
+        for (failure in DeliveryFailure.entries) test("moving $kind after $failure never grants it twice (restart=$restart)") {
+            withGiveawayFixture { fixture ->
+                val host = fixture.player("Host")
+                val winner = fixture.player("Winner")
+                var owner = if (prize) winner else host
+                val opened = fixture.openRecord(host, listOf(winner))
+                val pending = if (prize) opened.copy(status = GiveawayStatus.AWAITING_DELIVERY,
+                    drawingCandidates = opened.participants, winner = opened.participants.single())
+                else opened.copy(status = GiveawayStatus.AWAITING_REFUND)
+                val terminal = if (prize) GiveawayStatus.COMPLETED else GiveawayStatus.CANCELLED
+                fixture.redisFaults.rejectTerminal = failure == DeliveryFailure.TERMINAL_CAS
+                fixture.failPlayerSave = failure == DeliveryFailure.PLAYER_SAVE
+                fixture.journalFaults.failNextAppliedWrite = failure == DeliveryFailure.APPLIED_WRITE
+                fixture.repository.create(pending.validated()).join() shouldBe true
+                fixture.start()
+                fixture.await("item granted before $failure") {
+                    !fixture.service.isInventoryLocked(owner.uniqueId) && when (failure) {
+                        DeliveryFailure.PLAYER_SAVE -> fixture.saveAttempts > 0
+                        DeliveryFailure.APPLIED_WRITE -> fixture.journalFaults.appliedWriteFailures > 0
+                        DeliveryFailure.TERMINAL_CAS -> fixture.redisFaults.terminalFailures > 0
+                    }
+                }
+                val receipt = fixture.readJournal()
+                receipt.kind shouldBe kind
+                receipt.status shouldBe if (failure == DeliveryFailure.TERMINAL_CAS) JournalStatus.APPLIED else JournalStatus.PREPARED
+                fixture.successfulSaves shouldBe if (failure == DeliveryFailure.PLAYER_SAVE) 0 else 1
+                val mark = listOf("${pending.id}:$kind/${receipt.createdAtMs}")
+                fixture.lastSaveReceipts shouldBe mark
+                fixture.receipts(owner) shouldBe if (receipt.status == JournalStatus.APPLIED) emptyList() else mark
+                fixture.repository.load(pending.id).join()?.revision shouldBe pending.revision
+
+                val slot = receipt.changes.single().slot
+                owner.inventory.setItem(35, requireNotNull(owner.inventory.getItem(slot)).clone())
+                owner.inventory.setItem(slot, null)
+                InventoryPlan.from(receipt.changes).state(owner) shouldBe PlanState.BEFORE
+                fixture.diamonds(owner) shouldBe 1
+
+                fixture.redisFaults.rejectTerminal = false
+                fixture.failPlayerSave = false
+                if (restart) {
+                    owner = fixture.rejoin(owner)
+                    fixture.restartService()
+                } else fixture.service.claim(owner)
+                fixture.await("original receipt acknowledged without changing inventory") {
+                    fixture.repository.load(pending.id).join()?.status == terminal &&
+                        fixture.service.recoveryBacklog() == 0 && !fixture.service.isInventoryLocked(owner.uniqueId)
+                }
+                fixture.service.claim(owner)
+                fixture.await("nothing left to claim") {
+                    fixture.drainMessages(owner::nextComponentMessage).any { "Нет ожидающих призов или возвратов" in it }
+                }
+                fixture.diamonds(owner) shouldBe 1
+                fixture.diamonds(if (prize) host else winner) shouldBe 0
+                owner.inventory.getItem(35) shouldBe ItemStack.of(Material.DIAMOND, 1)
+                fixture.successfulSaves shouldBe if (failure == DeliveryFailure.APPLIED_WRITE) 2 else 1
+                fixture.receipts(owner) shouldBe emptyList()
+            }
+        }
+    }
+
+    test("restoring a profile from before the failed save grants its outstanding refund exactly once") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("Host")
+            val refund = fixture.openRecord(host).copy(status = GiveawayStatus.AWAITING_REFUND).validated()
+            fixture.failPlayerSave = true
+            fixture.repository.create(refund).join() shouldBe true
+            fixture.start()
+            fixture.await("unsaved native change") {
+                fixture.saveAttempts > 0 && !fixture.service.isInventoryLocked(host.uniqueId)
+            }
+            fixture.receipts(host).size shouldBe 1
+            val restored = fixture.rejoin(host, restoreContents = false)
+            fixture.receipts(restored) shouldBe emptyList()
+            fixture.diamonds(restored) shouldBe 0
+            fixture.failPlayerSave = false
+            fixture.restartService()
+            fixture.await("first saved refund after rollback") {
+                fixture.repository.load(refund.id).join()?.status == GiveawayStatus.CANCELLED &&
+                    fixture.service.recoveryBacklog() == 0
+            }
+            fixture.successfulSaves shouldBe 1
+            fixture.diamonds(restored) shouldBe 1
+            fixture.receipts(restored) shouldBe emptyList()
+
+            // The profile persisted before APPLIED still has the receipt until a subsequent player save.
+            fixture.restoreLastSaveReceipts(restored)
+            val returning = fixture.rejoin(restored)
+            fixture.receipts(returning).size shouldBe 1
+            fixture.await("stale receipt cleared on join") { fixture.receipts(returning).isEmpty() }
+            fixture.service.claim(returning)
+            fixture.paper.performTicks(40)
+            fixture.diamonds(returning) shouldBe 1
+            fixture.successfulSaves shouldBe 1
+        }
+    }
+
+    test("an ambiguous prize keeps its own receipt while a second prize is saved and recovered") {
+        withGiveawayFixture { fixture ->
+            val owner = fixture.player("Winner")
+            fun prize(name: String): GiveawayRecord {
+                val opened = fixture.openRecord(fixture.player(name), listOf(owner))
+                return opened.copy(status = GiveawayStatus.AWAITING_DELIVERY, drawingCandidates = opened.participants,
+                    winner = opened.participants.single()).validated()
+            }
+            val first = prize("First")
+            val second = prize("Second")
+            fixture.failPlayerSave = true
+            fixture.repository.create(first).join() shouldBe true
+            fixture.start()
+            fixture.await("first prize with failed save") {
+                fixture.saveAttempts > 0 && !fixture.service.isInventoryLocked(owner.uniqueId)
+            }
+            val slot = fixture.readJournal().changes.single().slot
+            val original = fixture.receipts(owner).single()
+            owner.inventory.setItem(35, requireNotNull(owner.inventory.getItem(slot)).clone())
+            owner.inventory.setItem(slot, ItemStack.of(Material.DIRT, 1))
+            fixture.replayDeferredDelivery(first)
+            fixture.service.isInventoryLocked(owner.uniqueId) shouldBe false
+            fixture.failPlayerSave = false
+            fixture.journalFaults.failNextAppliedWrite = true
+            fixture.repository.create(second).join() shouldBe true
+            fixture.await("both grants pending") {
+                fixture.journalFaults.appliedWriteFailures == 1 && !fixture.service.isInventoryLocked(owner.uniqueId)
+            }
+            fixture.receipts(owner).size shouldBe 2
+            fixture.lastSaveReceipts shouldBe fixture.receipts(owner)
+            fixture.diamonds(owner) shouldBe 2
+            val returning = fixture.rejoin(owner)
+            fixture.restartService()
+            fixture.await("second prize acknowledged independently") {
+                fixture.repository.load(second.id).join()?.status == GiveawayStatus.COMPLETED &&
+                    fixture.service.recoveryBacklog() == 1
+            }
+            fixture.repository.load(first.id).join()?.status shouldBe GiveawayStatus.AWAITING_DELIVERY
+            fixture.receipts(returning) shouldBe listOf(original)
+            returning.inventory.getItem(slot)?.type shouldBe Material.DIRT
+            returning.inventory.setItem(slot, null)
+            fixture.service.claim(returning)
+            fixture.await("first receipt acknowledged without a third item") {
+                fixture.repository.load(first.id).join()?.status == GiveawayStatus.COMPLETED &&
+                    fixture.service.recoveryBacklog() == 0
+            }
+            fixture.receipts(returning) shouldBe emptyList()
+            fixture.diamonds(returning) shouldBe 2
+        }
+    }
+
+    test("PREPARED recovery preserves ambiguous slots and retries a failed player save before APPLIED") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("Host")
+            val refund = fixture.openRecord(host).copy(status = GiveawayStatus.AWAITING_REFUND).validated()
+            fixture.failPlayerSave = true
+            fixture.repository.create(refund).join() shouldBe true
+            fixture.start()
+            fixture.await("native change with a failed save") {
+                fixture.saveAttempts == 1 && !fixture.service.isInventoryLocked(host.uniqueId)
+            }
+            val receipt = fixture.readJournal()
+            receipt.status shouldBe JournalStatus.PREPARED
+            val slot = receipt.changes.single().slot
+            val diamond = requireNotNull(host.inventory.getItem(slot)).clone()
+            host.inventory.setItem(slot, ItemStack.of(Material.DIRT, 1))
+            fixture.service.claim(host)
+            fixture.paper.performTicks(25)
+            fixture.readJournal().status shouldBe JournalStatus.PREPARED
+            host.inventory.getItem(slot)?.type shouldBe Material.DIRT
+            fixture.saveAttempts shouldBe 1
+
+            host.inventory.setItem(slot, diamond)
+            fixture.service.claim(host)
+            fixture.await("second save or premature terminal confirmation") {
+                !fixture.service.isInventoryLocked(host.uniqueId) &&
+                    (fixture.saveAttempts > 1 || fixture.repository.load(refund.id).join()?.status == GiveawayStatus.CANCELLED)
+            }
+            fixture.repository.load(refund.id).join()?.status shouldBe GiveawayStatus.AWAITING_REFUND
+            fixture.readJournal().status shouldBe JournalStatus.PREPARED
+            fixture.failPlayerSave = false
+            fixture.service.claim(host)
+            fixture.await("saved refund and exact journal acknowledgement") {
+                fixture.repository.load(refund.id).join()?.status == GiveawayStatus.CANCELLED &&
+                    fixture.service.recoveryBacklog() == 0
+            }
+            fixture.diamonds(host) shouldBe 1
+            fixture.successfulSaves shouldBe 1
         }
     }
 
@@ -631,6 +918,7 @@ class GiveawayServiceMockBukkitTest : FunSpec({
                     !fixture.service.isInventoryLocked(host.uniqueId)
             }
             fixture.journalFaults.appliedWriteFailures shouldBe 1
+            fixture.lastSaveReceipts shouldBe emptyList()
             fixture.service.isInventoryLocked(host.uniqueId) shouldBe false
         }
     }
@@ -749,9 +1037,19 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
     val redis = InMemoryRedis(ServerIdentity { "spawn" })
     val redisFaults = UnknownOutcomeRedis(redis)
     val repository = RedisGiveawayRepository(redisFaults)
-    val journalFaults = FailingInventoryJournalRepository(InventoryJournalStore(dataRoot))
-    val backendDirectory: GiveawayBackendDirectory
-    val service: GiveawayService
+    var journalFaults = FailingInventoryJournalRepository(InventoryJournalStore(dataRoot))
+        private set
+    var failPlayerSave = false
+    var saveAttempts = 0
+        private set
+    var successfulSaves = 0
+        private set
+    var lastSaveReceipts: List<String> = emptyList()
+        private set
+    private val receiptsKey = NamespacedKey(plugin, "delivery_receipts/spawn")
+    var service: GiveawayService
+        private set
+    private var listener: GiveawayListener
     val transfers = mutableListOf<String>()
     var transferResult = BackendTransferResult.SENT
     private val presentation = RecordingGiveawayPresentationPort()
@@ -769,18 +1067,24 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
         nativeCleanup = PaperNativeCleanupServiceProvider(plugin)
         writeFixtureConfig(dataRoot, intensity)
         ConfigManager.clear()
+        service = createService()
+        listener = GiveawayListener(service)
+        paper.server.pluginManager.registerEvents(listener, plugin)
+    }
+
+    private fun createService(): GiveawayService {
         val settings = GiveawayConfig.load(dataRoot)
         val locale = GiveawayLocale(dataRoot) { settings }
         val catalog = dataRoot.resolve("items-ru.json")
         Files.writeString(catalog, """{"item.minecraft.diamond":"Алмаз","item.minecraft.emerald":"Изумруд"}""")
-        backendDirectory = GiveawayBackendDirectory(
+        val backendDirectory = GiveawayBackendDirectory(
             redis = redisFaults,
             localServerId = settings.serverId,
             allowedOrigins = settings.allowedOrigins,
             leaseMillis = settings.presenceLeaseSeconds * 1_000L,
             clockMs = { nowMs },
         )
-        service = GiveawayService(
+        return GiveawayService(
             plugin = plugin,
             settings = settings,
             locale = locale,
@@ -795,9 +1099,35 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
             clockMs = { nowMs },
             presentation = presentation,
             travel = ImmediateGiveawayTravelPort,
-            playerData = GiveawayPlayerDataPersistence { check(Bukkit.isPrimaryThread()) },
+            playerData = GiveawayPlayerDataPersistence {
+                check(Bukkit.isPrimaryThread())
+                lastSaveReceipts = receipts(it)
+                saveAttempts++
+                check(!failPlayerSave) { "Injected player save failure" }
+                successfulSaves++
+            },
         )
-        paper.server.pluginManager.registerEvents(GiveawayListener(service), plugin)
+    }
+
+    fun readJournal(): InventoryJournalRecord = storage.submit { journalFaults.loadAll().single() }.join()
+
+    fun receipts(player: Player) = player.persistentDataContainer.get(receiptsKey, PersistentDataType.LIST.strings()).orEmpty()
+
+    fun restoreLastSaveReceipts(player: Player) {
+        player.persistentDataContainer.set(receiptsKey, PersistentDataType.LIST.strings(), lastSaveReceipts)
+    }
+
+    fun restartService() {
+        org.bukkit.event.HandlerList.unregisterAll(listener)
+        val cleanup = service.closeAsync()
+        await("service shutdown") { cleanup.isDone }
+        cleanup.join()
+        storage.submit { service.closePersistence() }.join()
+        journalFaults = FailingInventoryJournalRepository(InventoryJournalStore(dataRoot))
+        service = createService()
+        listener = GiveawayListener(service)
+        paper.server.pluginManager.registerEvents(listener, plugin)
+        start()
     }
 
     fun start() {
@@ -818,7 +1148,28 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
             .invoke(service) as CompletableFuture<Unit>
     }
 
+    // Replay the exact record captured by a queued claim after another delivery has retired its journal.
+    fun replayDeferredDelivery(record: GiveawayRecord) {
+        GiveawayService::class.java.getDeclaredMethod("attemptPending", GiveawayRecord::class.java).apply { isAccessible = true }
+            .invoke(service, record)
+    }
+
+    fun diamonds(player: Player): Int = player.inventory.storageContents.filterNotNull()
+        .filter { it.type == Material.DIAMOND }.sumOf(ItemStack::getAmount)
+
     fun player(name: String) = paper.addPlayer(name).also { it.isOp = true; it.teleport(world.spawnLocation) }
+
+    fun rejoin(player: PlayerMock, restoreContents: Boolean = true): PlayerMock {
+        val next = PlayerMock(paper.server, player.name, player.uniqueId)
+        if (restoreContents) {
+            next.inventory.storageContents = player.inventory.storageContents.map { it?.clone() }.toTypedArray()
+            player.persistentDataContainer.copyTo(next.persistentDataContainer, true)
+        }
+        player.disconnect() shouldBe true
+        paper.server.addPlayer(next)
+        next.teleport(world.spawnLocation)
+        return next
+    }
 
     fun openRecord(
         host: Player,
@@ -924,6 +1275,7 @@ private class UnknownOutcomeRedis(
 ) : RedisOperations by delegate {
     @Volatile var failNextRecordCasAfterCommit: Boolean = false
     @Volatile var failNextTerminalCasAfterCommit: Boolean = false
+    @Volatile var rejectTerminal: Boolean = false
     @Volatile var terminalFailures: Int = 0
     @Volatile var beforeNextOpenResult: (() -> Unit)? = null
 
@@ -933,6 +1285,12 @@ private class UnknownOutcomeRedis(
         expectedValue: String?,
         replacementValue: String?,
     ): CompletableFuture<Boolean> {
+        if (rejectTerminal && key == RedisGiveawayRepository.RECORDS_KEY &&
+            (replacementValue?.contains("\"status\":\"COMPLETED\"") == true ||
+                replacementValue?.contains("\"status\":\"CANCELLED\"") == true)) {
+            terminalFailures++
+            return CompletableFuture.failedFuture(IllegalStateException("terminal Redis write unavailable"))
+        }
         val result = delegate.compareAndSetMapEntry(key, mapKey, expectedValue, replacementValue)
         if (key != RedisGiveawayRepository.RECORDS_KEY) return result
         if (replacementValue?.contains("\"status\":\"OPEN\"") == true) {
