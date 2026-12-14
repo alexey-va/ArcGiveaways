@@ -1,6 +1,6 @@
 schema = 1
 platform = "paper"
-core_version = "2.7.90"
+core_version = "2.7.93"
 
 capabilities = [
   "backend-transfer",

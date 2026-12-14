@@ -9,8 +9,8 @@ object GiveawayPvpProtection {
         val id = playerId.toString()
         return records.any { record ->
             record.serverId == serverId &&
-                record.status in setOf(GiveawayStatus.OPEN, GiveawayStatus.DRAWING) &&
-                (record.hostId == id || record.participants.any { it.playerId == id })
+                (record.status == GiveawayStatus.OPEN || record.status == GiveawayStatus.DRAWING) &&
+                (record.hostId == id || record.hasParticipant(id))
         }
     }
 }

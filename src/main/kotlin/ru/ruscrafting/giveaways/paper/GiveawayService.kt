@@ -802,7 +802,7 @@ class GiveawayService(
                     player.sendMessage(locale.render(if (record == null) MessageKey.NOT_FOUND else MessageKey.NOT_OPEN, player))
                     return@onMain
                 }
-                if (record.participants.none { it.playerId == player.uniqueId.toString() }) {
+                if (!record.hasParticipant(player.uniqueId.toString())) {
                     player.sendMessage(locale.render(MessageKey.FOLLOW_DENIED, player))
                     return@onMain
                 }
@@ -899,7 +899,7 @@ class GiveawayService(
         val participant = GiveawayParticipant(player.uniqueId.toString(), player.name, clockMs())
         repository.update(record.id) { current ->
             if (current.status != GiveawayStatus.OPEN || current.serverId != localBackend.value || current.hostId == participant.playerId ||
-                current.participants.any { it.playerId == participant.playerId } ||
+                current.hasParticipant(participant.playerId) ||
                 current.participants.size >= settings.maximumParticipants
             ) null else current.copy(participants = current.participants + participant)
         }.onMain(
@@ -915,7 +915,7 @@ class GiveawayService(
                         val key = when {
                             current.status != GiveawayStatus.OPEN || current.serverId != localBackend.value -> MessageKey.NOT_OPEN
                             current.hostId == participant.playerId -> MessageKey.HOST_CANNOT_JOIN
-                            current.participants.any { it.playerId == participant.playerId } -> MessageKey.ALREADY_JOINED
+                            current.hasParticipant(participant.playerId) -> MessageKey.ALREADY_JOINED
                             current.participants.size >= settings.maximumParticipants -> MessageKey.FULL
                             else -> MessageKey.GENERIC_ERROR
                         }
@@ -932,7 +932,7 @@ class GiveawayService(
         repository.load(giveawayId).onMain(
             success = { record ->
                 if (!currentConnection(player)) return@onMain
-                val alreadyJoined = record?.participants?.any { it.playerId == player.uniqueId.toString() } == true
+                val alreadyJoined = record?.hasParticipant(player.uniqueId.toString()) == true
                 val canArrive = record?.status == GiveawayStatus.OPEN ||
                     (record?.status == GiveawayStatus.DRAWING && alreadyJoined)
                 if (record == null || record.id != giveawayId || !canArrive || record.serverId != localBackend.value) {
@@ -961,7 +961,7 @@ class GiveawayService(
             success = { teleported ->
                 if (!currentConnection(player)) return@onMain
                 if (teleported) {
-                    if (record.participants.any { it.playerId == player.uniqueId.toString() }) {
+                    if (record.hasParticipant(player.uniqueId.toString())) {
                         player.sendMessage(locale.render(MessageKey.FOLLOW_ARRIVED, player))
                     } else {
                         joinLocal(player, record)

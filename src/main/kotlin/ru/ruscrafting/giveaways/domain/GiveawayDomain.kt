@@ -4,6 +4,7 @@ import ru.arc.network.BackendServerId
 import ru.arc.network.NetworkPlayerName
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.HexFormat
 import java.util.UUID
 
 enum class GiveawayStatus {
@@ -27,14 +28,16 @@ data class ItemPayload(
     /** Internal native decoder input; callers treat the array as read-only after worker validation. */
     internal fun nativeBytes(): ByteArray = requireNotNull(preparedNativeBytes) { "Item payload was not validated" }
 
-    fun decodedBytes(): ByteArray {
+    fun decodedBytes(): ByteArray = prepareBytes().copyOf()
+
+    internal fun prepareBytes(): ByteArray {
         require(materialKey.matches(RESOURCE_KEY)) { "Invalid item material key" }
         require(amount in 1..MAX_AMOUNT) { "Invalid item amount" }
         require(bytesBase64.length <= MAX_BASE64_CHARS) { "Item payload is too large" }
         val bytes = Base64.getDecoder().decode(bytesBase64)
         require(bytes.size in 1..MAX_BYTES) { "Item payload is empty or too large" }
         require(sha256(bytes) == sha256) { "Item payload checksum mismatch" }
-        preparedNativeBytes = bytes.copyOf()
+        preparedNativeBytes = bytes
         return bytes
     }
 
@@ -47,11 +50,11 @@ data class ItemPayload(
         fun capture(materialKey: String, amount: Int, bytes: ByteArray): ItemPayload {
             require(bytes.size in 1..MAX_BYTES) { "Item payload is empty or too large" }
             return ItemPayload(materialKey, amount, Base64.getEncoder().encodeToString(bytes), sha256(bytes))
-                .also { it.decodedBytes() }
+                .also { it.prepareBytes() }
         }
 
         private fun sha256(bytes: ByteArray): String =
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
     }
 }
 
@@ -67,6 +70,9 @@ data class GiveawayParticipant(
         return this
     }
 }
+
+private fun List<GiveawayParticipant>.playerIds() =
+    mapTo(HashSet.newHashSet<String>(size), GiveawayParticipant::playerId)
 
 data class GiveawayRecord(
     val protocolVersion: Int = PROTOCOL_VERSION,
@@ -117,13 +123,15 @@ data class GiveawayRecord(
         require(participants.size <= maxParticipants.coerceIn(1, MAX_PARTICIPANTS)) { "Too many participants" }
         participants.forEach(GiveawayParticipant::validated)
         drawingCandidates.forEach(GiveawayParticipant::validated)
-        require(participants.map { it.playerId }.distinct().size == participants.size) { "Duplicate participant" }
-        require(drawingCandidates.map { it.playerId }.distinct().size == drawingCandidates.size) { "Duplicate draw candidate" }
-        require(drawingCandidates.all { candidate -> participants.any { it.playerId == candidate.playerId } }) {
+        val registered = participants.playerIds()
+        require(registered.size == participants.size) { "Duplicate participant" }
+        val candidates = drawingCandidates.playerIds()
+        require(candidates.size == drawingCandidates.size) { "Duplicate draw candidate" }
+        require(registered.containsAll(candidates)) {
             "Draw candidate was not registered"
         }
         winner?.validated()
-        if (winner != null) require(drawingCandidates.any { it.playerId == winner.playerId }) { "Winner was not in the draw snapshot" }
+        if (winner != null) require(winner.playerId in candidates) { "Winner was not in the draw snapshot" }
         when (status) {
             GiveawayStatus.DRAWING -> require(drawingEndsAtMs != null && drawingCandidates.isNotEmpty()) { "Drawing snapshot is missing" }
             GiveawayStatus.AWAITING_DELIVERY, GiveawayStatus.COMPLETED -> require(winner != null) { "Winner is missing" }
@@ -131,9 +139,11 @@ data class GiveawayRecord(
         }
         if (status == GiveawayStatus.COMPLETED || status == GiveawayStatus.CANCELLED) require(terminalAtMs != null) { "Terminal timestamp is missing" }
         require(terminalReason == null || terminalReason.length <= 96) { "Terminal reason is too long" }
-        item.decodedBytes()
+        item.prepareBytes()
         return this
     }
+
+    fun hasParticipant(playerId: String): Boolean = participants.any { it.playerId == playerId }
 
     fun isActive(): Boolean = status in ACTIVE_STATUSES
 
@@ -183,7 +193,7 @@ class GiveawayEngine(
         participant.validated()
         if (record.status != GiveawayStatus.OPEN) return JoinDecision.NotOpen
         if (record.hostId == participant.playerId) return JoinDecision.HostExcluded
-        if (record.participants.any { it.playerId == participant.playerId }) return JoinDecision.AlreadyJoined(record)
+        if (record.hasParticipant(participant.playerId)) return JoinDecision.AlreadyJoined(record)
         if (record.participants.size >= maxParticipants) return JoinDecision.Full
         return JoinDecision.Joined(record.copy(participants = record.participants + participant))
     }
@@ -195,7 +205,9 @@ class GiveawayEngine(
 
     fun beginDraw(record: GiveawayRecord, eligible: List<GiveawayParticipant>, nowMs: Long, drawingMillis: Long): GiveawayRecord {
         require(record.status == GiveawayStatus.OPEN)
-        val unique = eligible.distinctBy { it.playerId }.filter { candidate -> record.participants.any { it.playerId == candidate.playerId } }
+        // Preserve the first eligible entry and the original draw order.
+        val registered = record.participants.playerIds()
+        val unique = eligible.filter { registered.remove(it.playerId) }
         return if (unique.size < minimumParticipants) {
             record.copy(
                 status = GiveawayStatus.AWAITING_REFUND,

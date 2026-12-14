@@ -70,6 +70,31 @@ class GiveawayEngineTest :
             }
         }
 
+        "a full draw keeps the first eligible occurrence and rejects invalid snapshots" {
+            val players = List(250) { participant("Player$it") }
+            val record = giveaway(participants = players)
+            val full = GiveawayEngine(250, 1) { 0 }
+            val outsider = participant("Outsider")
+            val candidates = players.reversed()
+            val draw = full.beginDraw(record, candidates + outsider + candidates.first().copy(playerName = "Later"), 50_000, 6_000)
+            draw.validated().drawingCandidates shouldBe candidates
+            full.selectWinner(draw).validated().winner shouldBe players.last()
+            shouldThrow<IllegalArgumentException> { draw.copy(participants = players.drop(1) + players.last()).validated() }
+            shouldThrow<IllegalArgumentException> { draw.copy(drawingCandidates = candidates.drop(1) + candidates.last()).validated() }
+            shouldThrow<IllegalArgumentException> { draw.copy(drawingCandidates = candidates.drop(1) + outsider).validated() }
+            shouldThrow<IllegalArgumentException> { draw.copy(winner = outsider).validated() }
+        }
+
+        "item digest matches the original format and decoder output is not shared" {
+            val raw = byteArrayOf(1, 2, 3)
+            val payload = ItemPayload.capture("minecraft:diamond", 1, raw)
+            payload.sha256 shouldBe "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"
+            raw[0] = 4
+            payload.decodedBytes()[1] = 5
+            payload.nativeBytes().toList() shouldBe listOf<Byte>(1, 2, 3)
+            shouldThrow<IllegalArgumentException> { payload.copy(sha256 = payload.sha256.uppercase()).decodedBytes() }
+        }
+
         "item payload rejects corruption" {
             val payload = ItemPayload.capture("minecraft:diamond", 1, byteArrayOf(1, 2, 3))
             shouldThrow<IllegalArgumentException> { payload.copy(bytesBase64 = "AQIE").decodedBytes() }

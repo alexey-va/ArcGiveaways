@@ -111,7 +111,7 @@ data class InventoryJournalRecord(
         require(changes.map { it.slot }.distinct().size == changes.size)
         require(changes.all { it.slot in 0..35 })
         changes.forEach(SlotChange::prepareBytes)
-        item.decodedBytes()
+        item.prepareBytes()
         return this
     }
 

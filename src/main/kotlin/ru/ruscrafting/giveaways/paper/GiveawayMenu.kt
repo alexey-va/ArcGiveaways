@@ -67,7 +67,7 @@ class GiveawayMenu(
     }
 
     private fun activeButton(player: Player, index: Int, record: GiveawayRecord): PaperDialogButton {
-        val joined = record.participants.any { it.playerId == player.uniqueId.toString() }
+        val joined = record.hasParticipant(player.uniqueId.toString())
         return closingButton(
             "active_$index",
             text(player, if (joined) MessageKey.MENU_FOLLOW_LABEL else MessageKey.MENU_JOIN_LABEL, "host" to record.hostName),
