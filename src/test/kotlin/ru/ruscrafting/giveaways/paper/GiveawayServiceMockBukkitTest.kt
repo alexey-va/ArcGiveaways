@@ -767,7 +767,7 @@ class GiveawayServiceMockBukkitTest : FunSpec({
     for (prize in listOf(true, false)) for (restart in listOf(false, true)) {
         val kind = if (prize) JournalKind.PRIZE else JournalKind.REFUND
         for (failure in DeliveryFailure.entries) test("moving $kind after $failure never grants it twice (restart=$restart)") {
-            withGiveawayFixture { fixture ->
+            withGiveawayFixture(singleStep = true) { fixture ->
                 val host = fixture.player("Host")
                 val winner = fixture.player("Winner")
                 var owner = if (prize) winner else host
@@ -863,7 +863,7 @@ class GiveawayServiceMockBukkitTest : FunSpec({
     }
 
     test("an ambiguous prize keeps its own receipt while a second prize is saved and recovered") {
-        withGiveawayFixture { fixture ->
+        withGiveawayFixture(singleStep = true) { fixture ->
             val owner = fixture.player("Winner")
             fun prize(name: String): GiveawayRecord {
                 val opened = fixture.openRecord(fixture.player(name), listOf(owner))
@@ -914,7 +914,7 @@ class GiveawayServiceMockBukkitTest : FunSpec({
     }
 
     test("PREPARED recovery preserves ambiguous slots and retries a failed player save before APPLIED") {
-        withGiveawayFixture { fixture ->
+        withGiveawayFixture(singleStep = true) { fixture ->
             val host = fixture.player("Host")
             val refund = fixture.openRecord(host).copy(status = GiveawayStatus.AWAITING_REFUND).validated()
             fixture.failPlayerSave = true
@@ -1072,15 +1072,19 @@ class GiveawayServiceMockBukkitTest : FunSpec({
     }
 })
 
-private fun withGiveawayFixture(intensity: Double = 1.0, block: (GiveawayPaperFixture) -> Unit) {
+private fun withGiveawayFixture(
+    intensity: Double = 1.0,
+    singleStep: Boolean = false,
+    block: (GiveawayPaperFixture) -> Unit,
+) {
     try {
-        GiveawayPaperFixture(intensity).use(block)
+        GiveawayPaperFixture(intensity, singleStep).use(block)
     } catch (failure: TestAbortedException) {
         throw AssertionError("MockBukkit scenario was aborted instead of executed", failure)
     }
 }
 
-private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseable {
+private class GiveawayPaperFixture(private val intensity: Double, singleStep: Boolean) : AutoCloseable {
     val paper: MockBukkitTestRuntime = MockBukkitTestRuntime.open()
     private val plugin = paper.createSimplePlugin("ArcGiveawaysTest")
     private val dataRoot: Path = Files.createTempDirectory("arcgiveaways-paper-test-")
@@ -1115,7 +1119,8 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
     init {
         PaperArcRuntime.installScheduling(plugin)
         callbacks = LifecycleTaskScope()
-        nativeWork = BudgetedTaskQueue(callbacks)
+        // Observe the failed attempt before an already queued automatic retry can acknowledge its journal.
+        nativeWork = if (singleStep) BudgetedTaskQueue(callbacks, maximumSteps = 1) else BudgetedTaskQueue(callbacks)
         nativeCleanup = PaperNativeCleanupServiceProvider(plugin)
         writeFixtureConfig(dataRoot, intensity)
         ConfigManager.clear()

@@ -7,6 +7,7 @@ import org.bukkit.World
 import ru.arc.core.BudgetedTaskQueue
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.TestTaskScheduler
+import java.lang.ref.Reference
 import java.lang.reflect.Proxy
 
 class GiveawaySceneBudgetTest : StringSpec({
@@ -16,8 +17,11 @@ class GiveawaySceneBudgetTest : StringSpec({
         val queue = BudgetedTaskQueue(scope, maximumSteps = 128, nanoTime = { 0 })
         var calls = 0
         val counts = mutableMapOf<GiveawayVisualScene, Int>()
+        // Location only holds a weak reference. In production the server owns each loaded world.
+        val worlds = mutableListOf<World>()
         val pending = GiveawayVisualScene.entries.map { scene ->
             val world = particleWorld { count -> calls++; counts[scene] = counts.getOrDefault(scene, 0) + count }
+            worlds += world
             val steps = NativeGiveawayPresentationPort.sceneSteps(Location(world, 2.0, 70.0, 3.0), scene, GiveawaySceneSpec(1_200, 2.0))
             queue.submit({ true }) { if (steps.hasNext()) { steps.next(); false } else true }
         }
@@ -26,7 +30,11 @@ class GiveawaySceneBudgetTest : StringSpec({
         calls shouldBe 128
         pending.any { it.isDone } shouldBe false
         scheduler.tick(40)
-        pending.all { it.isDone && !it.isCompletedExceptionally } shouldBe true
+        Reference.reachabilityFence(worlds)
+        pending.forEach {
+            it.isDone shouldBe true
+            it.join()
+        }
         // Preserve the original integer rounding and the winner's extra villager burst.
         counts shouldBe mapOf(GiveawayVisualScene.AMBIENT to 1_200, GiveawayVisualScene.COUNTDOWN to 1_198,
             GiveawayVisualScene.DRAWING to 1_200, GiveawayVisualScene.WINNER to 1_240)
@@ -40,15 +48,17 @@ class GiveawaySceneBudgetTest : StringSpec({
         val queue = BudgetedTaskQueue(scope, maximumSteps = 2, nanoTime = { 0 })
         var calls = 0
         var current = true
-        val steps = NativeGiveawayPresentationPort.sceneSteps(Location(particleWorld { calls++ }, 0.0, 70.0, 0.0),
+        val world = particleWorld { calls++ }
+        val steps = NativeGiveawayPresentationPort.sceneSteps(Location(world, 0.0, 70.0, 0.0),
             GiveawayVisualScene.WINNER, GiveawaySceneSpec(1_200, 2.0))
         val result = queue.submit({ current }) { if (steps.hasNext()) { steps.next(); false } else true }
         scheduler.tick()
         calls shouldBe 2
         current = false
         scheduler.tick(10)
+        Reference.reachabilityFence(world)
         calls shouldBe 2
-        result.isCompletedExceptionally shouldBe true
+        result.isCancelled shouldBe true
         queue.close()
         scope.close()
     }
