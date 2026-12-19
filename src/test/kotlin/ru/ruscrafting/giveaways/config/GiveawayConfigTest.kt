@@ -174,14 +174,6 @@ class GiveawayConfigTest :
             }
         }
 
-        "starting giveaways is deny-by-default and owned by LuckPerms" {
-            val descriptor = requireNotNull(javaClass.getResourceAsStream("/plugin.yml"))
-                .bufferedReader()
-                .use { it.readText() }
-
-            Regex("arcgiveaways\\.start:\\s*\\n\\s*default: false").containsMatchIn(descriptor) shouldBe true
-        }
-
         "Redis bootstrap heals a persisted node identity without changing its connection" {
             val root = Files.createTempDirectory("arcgiveaways-redis-identity-")
             try {

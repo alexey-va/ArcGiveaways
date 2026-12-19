@@ -1,6 +1,7 @@
 package ru.ruscrafting.giveaways.paper
 
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.ints.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
 import org.bukkit.Location
 import org.bukkit.World
@@ -29,7 +30,11 @@ class GiveawaySceneBudgetTest : StringSpec({
         scheduler.tick()
         calls shouldBe 128
         pending.any { it.isDone } shouldBe false
-        scheduler.tick(40)
+        repeat(40) {
+            val before = calls
+            scheduler.tick()
+            (calls - before) shouldBeLessThanOrEqual 128
+        }
         Reference.reachabilityFence(worlds)
         pending.forEach {
             it.isDone shouldBe true

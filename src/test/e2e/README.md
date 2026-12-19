@@ -3,19 +3,19 @@
 The GitHub E2E job creates a disposable Redis 7.4 service on 127.0.0.1:6380
 with no password and runs `TEST_TIMEOUT=90000 ./gradlew plugwrightTest`.
 The synthetic configuration
-never imports ARC credentials. Paper 1.21.11, Plugwright 2.0.4, Node 22.14.0 and
-LuckPerms 5.5.17 are pinned. Paper binds to 127.0.0.1:25565 and its world/plugin
-data are recreated under `build/plugwright` on each run.
+never imports ARC credentials. The shared Paper E2E action verifies and stages
+Paper 26.3, the ARC providers and the protocol bridge in `build/paper-e2e/`.
+Plugwright 2.0.4 and Node 22.14.0 drive a 26.1 client through ViaBackwards.
+Paper binds to 127.0.0.1:25565 and recreates its data in `build/plugwright`.
 
-The scenario grants the test player the start permission through real LuckPerms,
-equips one synthetic diamond, starts a giveaway, proves escrow removed it,
-checks status and cancels. The inventory must receive exactly one diamond back.
-Two-player scenarios additionally reject another player's cancellation, repeat
-cancel/claim without a second refund, and run the complete draw with exactly one
-eligible participant. Rejoining preserves a single registration; the winner receives
-exactly one diamond and a repeated claim creates no item or host refund. Hosts
-lose OP after permission setup; IDs come from real command completion. The draw
-uses the production 45-second registration and 6-second drawing durations.
+The scenario checks that both a regular player and an operator need an explicit
+LuckPerms grant to start. After the grant, the host escrows one synthetic
+diamond, checks status and rejects cancellation by another player. Owner cancellation
+and repeat claims return exactly one diamond. A second scenario moves the only
+registered player past the radius before the draw and checks that the host
+receives the refund. A sole nearby entrant with room receives one diamond
+automatically. IDs come from command completion and the draw uses the production
+45-second registration and 6-second drawing durations.
 The full-inventory winner case fills all 36 storage slots, waits for the real
 pending-delivery state, reconnects, retries `/giveaway claim`, frees the inventory
 through the fixture command path, and proves exactly one prize is delivered.

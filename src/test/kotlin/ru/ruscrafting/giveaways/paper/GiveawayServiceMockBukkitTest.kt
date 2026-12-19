@@ -3,6 +3,7 @@ package ru.ruscrafting.giveaways.paper
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import net.kyori.adventure.text.Component
+import net.kyori.adventure.text.event.ClickEvent
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import net.kyori.adventure.title.Title
 import org.bukkit.Bukkit
@@ -1500,10 +1501,9 @@ private object ImmediateGiveawayTravelPort : GiveawayTravelPort {
         CompletableFuture.completedFuture(player.teleport(destination))
 }
 
-@Suppress("DEPRECATION")
 private fun Component.runCommands(): List<String> = buildList {
-    clickEvent()?.takeIf { it.action() == net.kyori.adventure.text.event.ClickEvent.Action.RUN_COMMAND }
-        ?.let { add(it.value()) }
+    clickEvent()?.takeIf { it.action() == ClickEvent.Action.RUN_COMMAND }
+        ?.let { add((it.payload() as ClickEvent.Payload.Text).value()) }
     children().forEach { addAll(it.runCommands()) }
 }
 

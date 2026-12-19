@@ -2,17 +2,25 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, expect, waitUntil } from '@drownek/plugwright';
 
-async function startGiveaway(player, signal) {
-  await player.makeOp();
-  player.chat(`/lp user ${player.username} permission set arcgiveaways.start true`);
-  await expect(player).toHaveReceivedMessage('Set arcgiveaways.start to true');
-  await player.deOp();
+async function startGiveaway(player, signal, checkDeniedStart = false) {
   await player.giveItem('diamond', 1);
   await waitUntil(() => player.bot.inventory.items().some((item) => item.name === 'diamond'), {
     signal,
     message: 'Synthetic giveaway item was not delivered',
   });
   await player.bot.equip(player.bot.inventory.items().find((item) => item.name === 'diamond'), 'hand');
+  if (checkDeniedStart) await assertStartDenied(player);
+  await player.makeOp();
+  if (checkDeniedStart) {
+    // The default-op admin route confirms that the operator permissions are active.
+    const since = player.getMessageBufferIndex();
+    player.chat('/giveaway admin');
+    await expect(player).toHaveReceivedMessage(/Active giveaways — \d+\./, { since });
+    await assertStartDenied(player);
+  }
+  player.chat(`/lp user ${player.username} permission set arcgiveaways.start true`);
+  await expect(player).toHaveReceivedMessage('Set arcgiveaways.start to true');
+  await player.deOp();
   player.chat('/giveaway start 1');
   await expect(player).toHaveReceivedMessage(/The giveaway is live|Раздача началась/i);
   await waitUntil(() => !player.bot.inventory.items().some((item) => item.name === 'diamond'), {
@@ -25,23 +33,30 @@ function diamonds(player) {
   return player.bot.inventory.items().filter(item => item.name === 'diamond').reduce((sum, item) => sum + item.count, 0);
 }
 
-async function assertRefundSettled(host, visitor, signal) {
+async function assertStartDenied(player) {
+  const since = player.getMessageBufferIndex();
+  player.chat('/giveaway start 1');
+  await expect(player).toHaveReceivedMessage('You do not have permission to use this command.', { since });
+  assert.equal(diamonds(player), 1, 'Starting without permission must preserve the prize');
+}
+
+async function assertDeliverySettled(recipient, other, signal) {
   // The inventory update can arrive before the terminal Redis acknowledgement.
   const deadline = Date.now() + 10_000;
   const response = /No prize or refund is pending\.$|Checking the pending delivery…$/;
   while (Date.now() < deadline) {
-    const since = host.getMessageBufferIndex();
-    host.chat('/giveaway claim');
-    await expect(host).toHaveReceivedMessage(response, { since, timeout: deadline - Date.now() });
-    assert.equal(diamonds(host), 1);
-    assert.equal(diamonds(visitor), 0);
-    const reply = host.messageBuffer.slice(since).find(message => response.test(message));
+    const since = recipient.getMessageBufferIndex();
+    recipient.chat('/giveaway claim');
+    await expect(recipient).toHaveReceivedMessage(response, { since, timeout: deadline - Date.now() });
+    assert.equal(diamonds(recipient), 1);
+    assert.equal(diamonds(other), 0);
+    const reply = recipient.messageBuffer.slice(since).find(message => response.test(message));
     if (reply.endsWith('No prize or refund is pending.')) return;
     assert.ok(reply.endsWith('Checking the pending delivery…'));
     if (deadline - Date.now() <= 250) break;
     await delay(250, undefined, { signal });
   }
-  assert.fail('Refund did not settle within 10 seconds');
+  assert.fail('Delivery did not settle within 10 seconds');
 }
 
 async function activeId(player) {
@@ -53,25 +68,13 @@ async function activeId(player) {
   return id;
 }
 
-test('giveaway start, status and cancel refund the host on real Paper', async ({ player, signal }) => {
-  await startGiveaway(player, signal);
-  player.clearMessages();
-  player.chat('/giveaway status');
-  await expect(player).toHaveReceivedMessage(/diamond|алмаз/i);
-  player.clearMessages();
-  player.chat('/giveaway cancel');
-  await expect(player).toHaveReceivedMessage(/The giveaway was cancelled|Раздача отменена/i);
-  await waitUntil(() => player.bot.inventory.items().filter((item) => item.name === 'diamond').reduce((sum, item) => sum + item.count, 0) === 1, {
-    signal,
-    message: 'Cancelled giveaway did not refund diamond',
-  });
-  assert.equal(player.bot.inventory.items().filter((item) => item.name === 'diamond').reduce((sum, item) => sum + item.count, 0), 1);
-});
-
-test('another player cannot cancel escrow; owner cancellation and repeat claim return exactly one item', async ({ player, createPlayer, signal }) => {
+test('only an authorized host can start and cancel escrow, returning one item', async ({ player, createPlayer, signal }) => {
   const intruder = await createPlayer({ username: 'GiveawayVisitor' });
-  await startGiveaway(player, signal);
+  await startGiveaway(player, signal, true);
   const id = await activeId(intruder);
+  const since = intruder.getMessageBufferIndex();
+  intruder.chat('/giveaway status');
+  await expect(intruder).toHaveReceivedMessage(/diamond/i, { since });
   intruder.chat(`/giveaway cancel ${id}`);
   await expect(intruder).toHaveReceivedMessage('You can only cancel your own giveaway.');
   assert.equal(await activeId(intruder), id);
@@ -83,11 +86,11 @@ test('another player cannot cancel escrow; owner cancellation and repeat claim r
   await waitUntil(() => diamonds(player) === 1, { signal });
   player.chat(`/giveaway cancel ${id}`);
   await expect(player).toHaveReceivedMessage('Registration for this giveaway is already closed.');
-  await assertRefundSettled(player, intruder, signal);
+  await assertDeliverySettled(player, intruder, signal);
 });
 
-test('the only eligible participant wins and cannot claim the delivered prize twice', async ({ player, createPlayer, signal }) => {
-  const participant = await createPlayer({ username: 'GiveawayWinner' });
+test('a registered participant outside the radius at draw time leaves the prize with the host', async ({ player, createPlayer, signal }) => {
+  const participant = await createPlayer({ username: 'GiveawayAway' });
   await startGiveaway(player, signal);
   const id = await activeId(participant);
   participant.chat(`/giveaway join ${id}`);
@@ -100,16 +103,36 @@ test('the only eligible participant wins and cannot claim the delivered prize tw
   assert.equal(diamonds(player), 0);
   assert.equal(diamonds(participant), 0);
 
-  // Keep the production registration/drawing durations; await the real lifecycle.
+  const center = player.bot.entity.position.clone();
+  await participant.teleport(center.x + 160, center.y, center.z);
+  await waitUntil(() => participant.bot.entity.position.x > center.x + 150, {
+    signal,
+    message: 'The entrant did not leave the giveaway radius before the draw',
+  });
+  await expect(player).toHaveReceivedMessage('Fewer than 1 players remained nearby.', { timeout: 70000 });
+  await waitUntil(() => diamonds(player) === 1, { signal });
+  const beforeClaim = participant.getMessageBufferIndex();
+  participant.chat('/giveaway claim');
+  await expect(participant).toHaveReceivedMessage('No prize or refund is pending.', { since: beforeClaim });
+  await assertDeliverySettled(player, participant, signal);
+});
+
+test('a sole eligible entrant with a free slot automatically receives exactly one prize', async ({ player, createPlayer, signal }) => {
+  const participant = await createPlayer({ username: 'GiveawayWinner' });
+  await startGiveaway(player, signal);
+  const id = await activeId(participant);
+  participant.chat(`/giveaway join ${id}`);
+  await expect(participant).toHaveReceivedMessage('You joined.');
+  assert.ok(participant.bot.inventory.emptySlotCount() > 0);
+
   await expect(participant).toHaveReceivedMessage('The item was delivered to your inventory.', { timeout: 70000 });
   await expect(participant).toHaveReceivedMessage(`Winner — ${participant.username}`);
   await waitUntil(() => diamonds(participant) === 1, { signal });
-  participant.chat('/giveaway claim');
-  await expect(participant).toHaveReceivedMessage('No prize or refund is pending.');
+  await assertDeliverySettled(participant, player, signal);
+
+  const beforeHostClaim = player.getMessageBufferIndex();
   player.chat('/giveaway claim');
-  await expect(player).toHaveReceivedMessage('No prize or refund is pending.');
-  assert.equal(diamonds(participant), 1);
-  assert.equal(diamonds(player), 0);
+  await expect(player).toHaveReceivedMessage('No prize or refund is pending.', { since: beforeHostClaim });
 });
 
 test('a full-inventory winner reconnects, retries the player claim, and receives one prize', async ({ player, createPlayer, signal }) => {
@@ -131,14 +154,18 @@ test('a full-inventory winner reconnects, retries the player claim, and receives
   await participant.rejoin();
   assert.equal(participant.bot.inventory.emptySlotCount(), 0);
 
+  const beforeClaim = participant.getMessageBufferIndex();
   participant.chat('/giveaway claim');
-  await expect(participant).toHaveReceivedMessage('Checking the pending delivery…');
+  await expect(participant).toHaveReceivedMessage('Checking the pending delivery…', { since: beforeClaim });
+  // Rejoin can already have issued the rate-limited full-inventory notice.
+  await expect(participant).toHaveReceivedMessage('Free some inventory space.', { since: beforeClaim, timeout: 15000 });
+  const beforeClear = participant.getMessageBufferIndex();
   await participant.executeAndSync(`minecraft:clear ${participant.username}`);
+  const beforeRetry = participant.getMessageBufferIndex();
   participant.chat('/giveaway claim');
-  await expect(participant).toHaveReceivedMessage('The item was delivered to your inventory.');
+  await expect(participant).toHaveReceivedMessage(/Checking the pending delivery…|No prize or refund is pending\./, { since: beforeRetry });
+  // Automatic delivery can also run while the clear command is synchronizing.
+  await expect(participant).toHaveReceivedMessage('The item was delivered to your inventory.', { since: beforeClear });
   await waitUntil(() => diamonds(participant) === 1, { signal });
-  participant.chat('/giveaway claim');
-  await expect(participant).toHaveReceivedMessage('No prize or refund is pending.');
-  assert.equal(diamonds(participant), 1);
-  assert.equal(diamonds(player), 0);
+  await assertDeliverySettled(participant, player, signal);
 });

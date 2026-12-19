@@ -1,5 +1,3 @@
-import java.security.MessageDigest
-
 plugins {
     kotlin("jvm") version "2.3.0"
     id("com.gradleup.shadow") version "9.3.0"
@@ -17,28 +15,8 @@ val integrationTestSourceSet = sourceSets.create("integrationTest") {
     runtimeClasspath += sourceSets.main.get().output + sourceSets.test.get().output
 }
 
-val e2eArcJar = providers.gradleProperty("e2eArcJar").map { file(it) }
-val e2eArcCoreJar = providers.gradleProperty("e2eArcCoreJar").map { file(it) }
-val verifyE2eProvider = tasks.register("verifyE2eProvider") {
-    description = "Verifies the standalone provider used by the isolated Paper fixture."
-    inputs.file(e2eArcCoreJar).optional()
-    doLast {
-        val provider = requireNotNull(e2eArcCoreJar.orNull) {
-            "Supply -Pe2eArcCoreJar=/absolute/path/ArcCore-0.1.13.jar for the real Paper fixture"
-        }
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(provider.readBytes()).joinToString("") { "%02x".format(it) }
-        require(digest == "952cca75616a433f7ee02ea0a0d078b4b88291dafd62e7acb415be3952dbef10") {
-            "ArcCore 0.1.13 fixture checksum mismatch: $digest"
-        }
-    }
-}
-tasks.withType<me.drownek.plugwright.AbstractPlugwrightTask>().configureEach {
-    dependsOn(verifyE2eProvider)
-}
-
 plugwright {
-    minecraftVersion.set("1.21.11")
+    minecraftVersion.set("26.3")
     runDir.set(layout.buildDirectory.dir("plugwright"))
     testsDir.set(layout.projectDirectory.dir("src/test/e2e"))
     downloadNode.set(true)
@@ -46,18 +24,25 @@ plugwright {
     acceptEula.set(true)
     jvmArgs.set(listOf("-Xms512M", "-Xmx2G", "-XX:ActiveProcessorCount=2"))
     downloadPlugins {
-        url("https://github.com/retrooper/packetevents/releases/download/v2.12.1/packetevents-spigot-2.12.1.jar")
         url("https://cdn.modrinth.com/data/Vebnzrzj/versions/OrIs0S6b/LuckPerms-Bukkit-5.5.17.jar")
     }
     writeFiles {
+        file("plugins/ViaVersion.jar", rootProject.file("build/paper-e2e/ViaVersion.jar"))
+        file("plugins/ViaBackwards.jar", rootProject.file("build/paper-e2e/ViaBackwards.jar"))
+        file("plugins/PacketEvents.jar", rootProject.file("build/paper-e2e/PacketEvents.jar"))
         file("server.properties", projectDir.resolve("src/test/e2e/fixtures/server.properties"))
-        e2eArcJar.orNull?.let { file("plugins/ARC.jar", it) }
-        e2eArcCoreJar.orNull?.let { file("plugins/ArcCore.jar", it) }
+        file("plugins/ARC.jar", rootProject.file("build/paper-e2e/ARC.jar"))
+        file("plugins/ArcCore.jar", rootProject.file("build/paper-e2e/ArcCore.jar"))
         file("plugins/ARC/modules/runtime.yml", projectDir.resolve("src/test/e2e/fixtures/arc-runtime.yml"))
         file("plugins/ARC/modules/ops-http.yml", projectDir.resolve("src/test/e2e/fixtures/arc-ops-http.yml"))
         file("plugins/ArcGiveaways/config.yml", projectDir.resolve("src/test/e2e/fixtures/config.yml").readText())
         file("plugins/ArcGiveaways/modules/redis.yml", projectDir.resolve("src/test/e2e/fixtures/redis.yml").readText())
     }
+}
+
+tasks.named<me.drownek.plugwright.PlugwrightTestTask>("plugwrightTest") {
+    serverJarPath.set(rootProject.file("build/paper-e2e/paper.jar").absolutePath)
+    minecraftVersion.set("26.1") // ViaBackwards translates the pinned Mineflayer protocol.
 }
 
 repositories {
