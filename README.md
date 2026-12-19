@@ -42,6 +42,11 @@ scales the whole show down from `1.0`, while `effects.particles` and
 - `/giveaway status` — show active giveaways.
 - `/giveaway cancel [id]` — cancel your giveaway and queue a safe refund.
 - `/giveaway claim` — retry a pending prize or refund after freeing inventory.
+- `/giveaway admin` — view current giveaway availability and actions as an
+  online player with `arcgiveaways.admin` or from the local console.
+- `/giveaway debug` — local console only, reports cached state, Redis
+  reconciliation, inventory locks and active displays without probing Redis.
+  The existing `/giveaway qa [id]` command performs a separate administrator check.
 - `/giveaway reload` — reload gameplay and locale configuration (admin).
 
 ## Build

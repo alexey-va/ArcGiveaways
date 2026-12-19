@@ -8,6 +8,7 @@ import ru.arc.redis.RedisConfigBootstrap
 import ru.arc.redis.RedisModuleConfig
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
 
 data class GiveawayStageEffectSettings(
     val enabled: Boolean,
@@ -56,34 +57,37 @@ data class GiveawayVisualEffectSettings(
     val itemDisplay: GiveawayItemDisplaySettings,
 )
 
+/** Parsed once per candidate. Reload publishes a new validated instance. */
 class GiveawayConfig(private val config: Config) {
-    val serverId: String get() = config.string("server-id", "spawn").trim().lowercase()
-    val radius: Double get() = config.double("giveaway.radius-blocks", 100.0)
-    val openSeconds: Int get() = config.int("giveaway.open-seconds", 45)
-    val drawingSeconds: Int get() = config.int("giveaway.drawing-seconds", 6)
-    val minimumParticipants: Int get() = config.int("giveaway.minimum-participants", 1)
-    val maximumParticipants: Int get() = config.int("giveaway.maximum-participants", 250)
-    val maximumItemAmount: Int get() = config.int("giveaway.maximum-item-amount", 64)
-    val hostCooldownSeconds: Int get() = config.int("giveaway.host-cooldown-seconds", 0)
-    val terminalRetentionMinutes: Int get() = config.int("giveaway.terminal-retention-minutes", 30)
-    val crossServerEnabled: Boolean get() = config.bool("cross-server.enabled", true)
-    val transferOnClick: Boolean get() = config.bool("cross-server.transfer-on-click", true)
-    val pendingJoinSeconds: Int get() = config.int("cross-server.pending-join-seconds", 45)
-    val hostHandoffSeconds: Int get() = config.int("cross-server.host-handoff-seconds", 45)
-    val presenceHeartbeatSeconds: Int get() = config.int("cross-server.presence-heartbeat-seconds", 5)
-    val presenceLeaseSeconds: Int get() = config.int("cross-server.presence-lease-seconds", 20)
-    val allowedOrigins: Set<String> get() = config.stringList(
-        "cross-server.allowed-origins",
-        listOf("spawn", "survival", "parkour"),
-    ).map { BackendServerId.of(it.trim().lowercase()).value }.toSet()
-    val importArcRedis: Boolean get() = config.bool("redis.import-arc-credentials", true)
-    val bossBarEnabled: Boolean get() = config.bool("effects.bossbar", true)
-    val actionBarEnabled: Boolean get() = config.bool("effects.actionbar", true)
-    val titlesEnabled: Boolean get() = config.bool("effects.titles", true)
-    val soundsEnabled: Boolean get() = config.bool("effects.sounds", true)
-    val particlesEnabled: Boolean get() = config.bool("effects.particles", true)
-    val fireworksEnabled: Boolean get() = config.bool("effects.fireworks", true)
-    val visualEffects: GiveawayVisualEffectSettings get() = GiveawayVisualEffectSettings(
+    val serverId: String = config.string("server-id", "spawn").trim().lowercase()
+    val radius: Double = config.double("giveaway.radius-blocks", 100.0)
+    val openSeconds: Int = config.int("giveaway.open-seconds", 45)
+    val drawingSeconds: Int = config.int("giveaway.drawing-seconds", 6)
+    val minimumParticipants: Int = config.int("giveaway.minimum-participants", 1)
+    val maximumParticipants: Int = config.int("giveaway.maximum-participants", 250)
+    val maximumItemAmount: Int = config.int("giveaway.maximum-item-amount", 64)
+    val hostCooldownSeconds: Int = config.int("giveaway.host-cooldown-seconds", 0)
+    val terminalRetentionMinutes: Int = config.int("giveaway.terminal-retention-minutes", 30)
+    val crossServerEnabled: Boolean = config.bool("cross-server.enabled", true)
+    val transferOnClick: Boolean = config.bool("cross-server.transfer-on-click", true)
+    val pendingJoinSeconds: Int = config.int("cross-server.pending-join-seconds", 45)
+    val hostHandoffSeconds: Int = config.int("cross-server.host-handoff-seconds", 45)
+    val presenceHeartbeatSeconds: Int = config.int("cross-server.presence-heartbeat-seconds", 5)
+    val presenceLeaseSeconds: Int = config.int("cross-server.presence-lease-seconds", 20)
+    val allowedOrigins: Set<String> = Collections.unmodifiableSet(
+        config.stringList(
+            "cross-server.allowed-origins",
+            listOf("spawn", "survival", "parkour"),
+        ).mapTo(linkedSetOf()) { BackendServerId.of(it.trim().lowercase()).value },
+    )
+    val importArcRedis: Boolean = config.bool("redis.import-arc-credentials", true)
+    val bossBarEnabled: Boolean = config.bool("effects.bossbar", true)
+    val actionBarEnabled: Boolean = config.bool("effects.actionbar", true)
+    val titlesEnabled: Boolean = config.bool("effects.titles", true)
+    val soundsEnabled: Boolean = config.bool("effects.sounds", true)
+    val particlesEnabled: Boolean = config.bool("effects.particles", true)
+    val fireworksEnabled: Boolean = config.bool("effects.fireworks", true)
+    val visualEffects: GiveawayVisualEffectSettings = GiveawayVisualEffectSettings(
         intensity = config.double("effects.intensity", 1.0),
         countdownThresholdSeconds = config.int("effects.scenes.countdown-threshold-seconds", 5),
         ambient = stageEffects("effects.scenes.ambient", intervalSeconds = 1, particleCount = 160, radius = 2.6, fireworkIntervalSeconds = 6),
@@ -98,13 +102,14 @@ class GiveawayConfig(private val config: Config) {
         ),
         fireworkStyle = GiveawayFireworkStyle(
             power = config.int("effects.firework-style.power", 1),
-            colors = config.stringList(
-                "effects.firework-style.colors",
-                listOf("#ff6b00", "#ffd166", "#ff2d95", "#7c4dff", "#38d9ff", "#7dff84"),
+            colors = java.util.List.copyOf(
+                config.stringList(
+                    "effects.firework-style.colors",
+                    listOf("#ff6b00", "#ffd166", "#ff2d95", "#7c4dff", "#38d9ff", "#7dff84"),
+                ),
             ),
-            fadeColors = config.stringList(
-                "effects.firework-style.fade-colors",
-                listOf("#ffffff", "#fff3c4"),
+            fadeColors = java.util.List.copyOf(
+                config.stringList("effects.firework-style.fade-colors", listOf("#ffffff", "#fff3c4")),
             ),
         ),
         glow = GiveawayGlowSettings(
@@ -119,8 +124,8 @@ class GiveawayConfig(private val config: Config) {
             rotationPeriodTicks = config.int("effects.item-display.rotation-period-ticks", 80),
         ),
     )
-    val defaultLocale: String get() = config.string("locale.default", "ru").lowercase()
-    val useClientLocale: Boolean get() = config.bool("locale.use-client-locale", false)
+    val defaultLocale: String = config.string("locale.default", "ru").lowercase()
+    val useClientLocale: Boolean = config.bool("locale.use-client-locale", false)
 
     fun validated(): GiveawayConfig {
         BackendServerId.of(serverId)

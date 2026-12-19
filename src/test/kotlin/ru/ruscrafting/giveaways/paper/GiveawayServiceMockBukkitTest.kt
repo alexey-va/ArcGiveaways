@@ -323,6 +323,36 @@ class GiveawayServiceMockBukkitTest : FunSpec({
         }
     }
 
+    test("idle ticks skip display work and a later giveaway resumes updates after reload") {
+        withGiveawayFixture { fixture ->
+            val service = fixture.service
+            service.currentGiveawayCount(true) shouldBe null
+            fixture.start()
+            fixture.await("initial reconciliation") { service.currentGiveawayCount(true) == 0 }
+            fixture.paper.performTicks(25)
+            val snapshot = service.debugSnapshot(true)
+            listOf("version=", "ready=true", "active=0", "inventory_locks=0", "journals=0",
+                "display_update_pending=false").forEach { snapshot.contains(it) shouldBe true }
+            service.debugSnapshot(true) shouldBe snapshot
+            service.debugSnapshot(false).contains("active=unavailable") shouldBe true
+            fixture.itemDisplays().isEmpty() shouldBe true
+
+            fixture.reloadItemDisplay(scale = 2.0)
+            val host = fixture.player("NewHost")
+            val record = fixture.openRecord(host)
+            fixture.repository.create(record).join() shouldBe true
+            fixture.await("first active giveaway and display") {
+                service.currentGiveawayCount(true) == 1 && fixture.itemDisplays().size == 1
+            }
+            fixture.itemDisplays().single().scale shouldBe 2.0f
+            val active = service.debugSnapshot(true)
+            active.contains("active=1") shouldBe true
+            active.contains("displays=1") shouldBe true
+            active.contains(host.name) shouldBe false
+            active.contains(host.uniqueId.toString()) shouldBe false
+        }
+    }
+
     test("active local giveaway displays the exact escrow item above the moving host without duplication") {
         withGiveawayFixture { fixture ->
             val host = fixture.player("Host")
@@ -385,6 +415,28 @@ class GiveawayServiceMockBukkitTest : FunSpec({
             fixture.await("reloaded item display") { fixture.itemDisplays().size == 2 }
             initial.handle.removed shouldBe true
             fixture.itemDisplays().last().scale shouldBe 2.0f
+        }
+    }
+
+    test("an active giveaway uses the reloaded firework palette without changing the prior snapshot") {
+        withGiveawayFixture { fixture ->
+            val host = fixture.player("Host")
+            val record = fixture.openRecord(host)
+            fixture.repository.create(record).join() shouldBe true
+            fixture.start()
+            fixture.await("initial firework") { fixture.fireworks().isNotEmpty() }
+            val previous = fixture.fireworks().first().style
+
+            val colors = listOf("#112233", "#334455", "#112233")
+            val fades = listOf("#ccddee", "#445566")
+            fixture.reloadFireworks(colors, fades)
+            fixture.nowMs = record.drawAtMs - 5_000L
+            fixture.await("countdown firework") { fixture.fireworks().any { it.scene == GiveawayVisualScene.COUNTDOWN } }
+            val current = fixture.fireworks().first { it.scene == GiveawayVisualScene.COUNTDOWN }.style
+            current.colors shouldBe colors
+            current.fadeColors shouldBe fades
+            previous.colors.first() shouldBe "#ff6b00"
+            previous.fadeColors.first() shouldBe "#ffffff"
         }
     }
 
@@ -1253,6 +1305,14 @@ private class GiveawayPaperFixture(private val intensity: Double) : AutoCloseabl
         writeFixtureConfig(dataRoot, intensity = intensity, itemDisplayScale = scale)
         ConfigManager.clear()
         service.reload(GiveawayConfig.load(dataRoot))
+    }
+
+    fun reloadFireworks(colors: List<String>, fades: List<String>) {
+        val config = ConfigManager.of(dataRoot, "config.yml")
+        config.setStringList("effects.firework-style.colors", colors)
+        config.setStringList("effects.firework-style.fade-colors", fades)
+        config.saveStrict()
+        service.reload(GiveawayConfig.inspect(dataRoot))
     }
 
     override fun close() {

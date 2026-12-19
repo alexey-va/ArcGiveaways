@@ -198,6 +198,7 @@ open class ArcGiveawaysPlugin : JavaPlugin() {
             activeService,
             locale,
             ::reloadPlugin,
+            redisConnected = manager::isConnected,
             openMenu = { player ->
                 dialogRuntime.beginFlow(player)
                 menu.open(player)

@@ -130,6 +130,8 @@ class GiveawayService(
     private var visualGeneration = 0L
     private val sceneWork = mutableMapOf<String, Pair<GiveawayVisualScene, CompletableFuture<Unit>>>()
     @Volatile private var reconcilePending = false
+    @Volatile private var lastReconciledAtMs: Long? = null
+    @Volatile private var reconcileFailed = false
     @Volatile private var glowPending = false
     private val bossSyncPending = mutableSetOf<String>()
     private val pendingVisualRetirements = ConcurrentHashMap.newKeySet<CompletableFuture<Void>>()
@@ -308,6 +310,28 @@ class GiveawayService(
     fun backendLeaseCount(): Int = backendDirectory.activeLeaseCount()
 
     fun participantCount(): Int = participantsGauge.get()
+
+    internal fun currentGiveawayCount(redisConnected: Boolean): Int? =
+        if (redisConnected && !closed.get() && eventBus != null && !reconcileFailed && lastReconciledAtMs != null &&
+            publishedSnapshotVersion == cacheVersion.get()) activeSnapshot.size else null
+
+    internal fun debugSnapshot(redisConnected: Boolean): String {
+        val active = currentGiveawayCount(redisConnected)
+        val config = settings
+        return StructuredDebugLine("ARCGIVEAWAYS_DEBUG").line(
+            "version" to plugin.pluginMeta.version, "ready" to (active != null && !presenceFailureLogged.get()),
+            "redis" to redisConnected, "events" to (eventBus != null), "cross_server" to config.crossServerEnabled,
+            "presence_failed" to presenceFailureLogged.get(), "backend_leases" to backendLeaseCount(),
+            "reconciling" to reconcilePending, "reconcile_failed" to reconcileFailed,
+            "reconcile_age_ms" to (lastReconciledAtMs?.let { (clockMs() - it).coerceAtLeast(0) } ?: "unavailable"),
+            "snapshot_pending" to (publishedSnapshotVersion != cacheVersion.get()),
+            "active" to (active ?: "unavailable"), "cached_records" to cache.size, "cached_entries" to participantCount(),
+            "starts" to startsInFlight.size, "draws" to drawsInFlight.size, "inventory_locks" to inventoryLocks.size,
+            "journals" to recoveryBacklog(), "journal_operations" to journalOperations.size,
+            "displays" to itemDisplays.size, "display_update_pending" to displayUpdatePending,
+            "open_s" to config.openSeconds, "radius_blocks" to config.radius, "max_participants" to config.maximumParticipants,
+        )
+    }
 
     private data class QaSelection(
         val query: String?,
@@ -1015,6 +1039,10 @@ class GiveawayService(
     private fun tick() {
         if (publishedSnapshotVersion != cacheVersion.get()) refreshActiveSnapshot()
         if (tickPending) return
+        if (cache.isEmpty()) {
+            if (originalGlow.isNotEmpty()) reconcileGlow()
+            return
+        }
         tickPending = true
         val records = cache.values.iterator()
         nativeWork.submit({ !closed.get() }) {
@@ -1444,13 +1472,14 @@ class GiveawayService(
 
     private fun updateItemDisplays() {
         if (displayUpdatePending) return
+        val displaySettings = settings.visualEffects.itemDisplay
+        if (itemDisplays.isEmpty() && (cache.isEmpty() || !displaySettings.enabled)) return
         displayUpdatePending = true
         val generation = visualGeneration
         val records = cache.values.iterator()
         val desiredIds = mutableSetOf<String>()
         var stale: Iterator<String>? = null
         nativeWork.submit({ !closed.get() && generation == visualGeneration }) {
-            val displaySettings = settings.visualEffects.itemDisplay
             if (records.hasNext() && displaySettings.enabled) {
                 val record = records.next()
             if (record.serverId != settings.serverId ||
@@ -1744,6 +1773,8 @@ class GiveawayService(
                     }
                 }.thenCompose { it }
             }.whenComplete { _, failure ->
+                if (failure == null) lastReconciledAtMs = clockMs()
+                reconcileFailed = failure != null
                 reconcilePending = false
                 if (failure != null && !closed.get()) plugin.logger.warning("Giveaway Redis reconciliation failed: ${failure.message}")
             }

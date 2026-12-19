@@ -49,6 +49,55 @@ class GiveawayConfigTest :
             }
         }
 
+        "repeated effect reads reuse one validated generation until a valid reload" {
+            val root = Files.createTempDirectory("arcgiveaways-effects-generation-")
+            try {
+                fun candidate(scale: Double): GiveawayConfig {
+                    Files.writeString(root.resolve("config.yml"),
+                        "server-id: spawn\neffects:\n  item-display:\n    scale: $scale\n")
+                    return GiveawayConfig.inspect(root)
+                }
+                val first = candidate(1.25)
+                val effects = first.visualEffects
+                repeat(100) { (first.visualEffects === effects) shouldBe true }
+                shouldThrow<IllegalArgumentException> { candidate(4.0) }
+                val updated = candidate(2.0)
+                first.visualEffects.itemDisplay.scale shouldBe 1.25
+                updated.visualEffects.itemDisplay.scale shouldBe 2.0
+                (updated.visualEffects === effects) shouldBe false
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+        "cached origins and firework palettes cannot be mutated through their public views" {
+            val root = Files.createTempDirectory("arcgiveaways-readonly-settings-")
+            try {
+                Files.writeString(
+                    root.resolve("config.yml"),
+                    """
+                    server-id: spawn
+                    cross-server:
+                      allowed-origins: [Parkour, spawn, parkour, survival]
+                    effects:
+                      firework-style:
+                        colors: ['#ff0000', '#0000ff', '#ff0000']
+                        fade-colors: ['#ccddff', '#112233']
+                    """.trimIndent(),
+                )
+                val settings = GiveawayConfig.inspect(root)
+                val style = settings.visualEffects.fireworkStyle
+                shouldThrow<UnsupportedOperationException> { (settings.allowedOrigins as MutableSet).clear() }
+                shouldThrow<UnsupportedOperationException> { (style.colors as MutableList)[0] = "#000000" }
+                shouldThrow<UnsupportedOperationException> { (style.fadeColors as MutableList).clear() }
+                settings.allowedOrigins.toList() shouldBe listOf("parkour", "spawn", "survival")
+                style.colors shouldBe listOf("#ff0000", "#0000ff", "#ff0000")
+                style.fadeColors shouldBe listOf("#ccddff", "#112233")
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
         "visual spectacle defaults are vivid but bounded" {
             val root = Files.createTempDirectory("arcgiveaways-default-effects-")
             try {

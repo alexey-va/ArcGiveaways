@@ -11,6 +11,8 @@ import java.nio.file.Path
 
 enum class MessageKey(val path: String) {
     PREFIX("prefix"), HELP("help"), PLAYER_ONLY("player-only"), NO_PERMISSION("no-permission"),
+    ADMIN_OVERVIEW("admin-overview"), ADMIN_UNAVAILABLE("admin-unavailable"),
+    ADMIN_ACTIONS("admin-actions"), ADMIN_HINT("admin-hint"),
     REDIS_UNAVAILABLE("redis-unavailable"), EMPTY_HAND("empty-hand"), BAD_AMOUNT("bad-amount"),
     BUSY("busy"), COOLDOWN("cooldown"), STARTING("starting"), STARTED("started"), START_FAILED("start-failed"),
     ANNOUNCEMENT("announcement"),

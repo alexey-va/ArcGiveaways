@@ -3,6 +3,8 @@ package ru.ruscrafting.giveaways.paper
 import org.bukkit.command.Command
 import org.bukkit.command.CommandExecutor
 import org.bukkit.command.CommandSender
+import org.bukkit.command.ConsoleCommandSender
+import org.bukkit.command.RemoteConsoleCommandSender
 import org.bukkit.command.TabCompleter
 import org.bukkit.entity.Player
 import java.util.concurrent.CompletableFuture
@@ -13,6 +15,7 @@ class GiveawayCommand(
     private val service: GiveawayService,
     private val locale: GiveawayLocale,
     private val reload: () -> CompletableFuture<Result<Unit>>,
+    private val redisConnected: () -> Boolean,
     private val openMenu: (Player) -> Unit = {},
     private val qaReport: (CommandSender, String?) -> CompletableFuture<Unit> = service::sendQaReport,
 ) : CommandExecutor, TabCompleter {
@@ -22,8 +25,24 @@ class GiveawayCommand(
             return true
         }
         val subcommand = args[0].lowercase()
+        if (args.getOrNull(1).equals("debug", ignoreCase = true)) return true
+        if (subcommand == "debug") {
+            if (sender.isLocalConsole() && args.size == 1) sender.sendMessage(service.debugSnapshot(redisConnected()))
+            return true
+        }
+        if (subcommand == "admin") {
+            if (!sender.canViewAdmin() || args.size != 1) return true
+            val count = service.currentGiveawayCount(redisConnected())
+            if (count == null) sender.sendMessage(locale.render(MessageKey.ADMIN_UNAVAILABLE, sender))
+            else sender.sendMessage(locale.render(MessageKey.ADMIN_OVERVIEW, sender, mapOf(
+                "count" to locale.text(count), "seconds" to locale.text(service.menuOpenSeconds()),
+            )))
+            if (sender.hasPermission(ADMIN_PERMISSION)) sender.sendMessage(locale.render(MessageKey.ADMIN_ACTIONS, sender))
+            return true
+        }
         if (subcommand == "help") {
             sender.sendMessage(locale.render(MessageKey.HELP, sender))
+            if (sender.canViewAdmin()) sender.sendMessage(locale.render(MessageKey.ADMIN_HINT, sender))
             return true
         }
         if (subcommand == "menu") {
@@ -31,7 +50,7 @@ class GiveawayCommand(
             return true
         }
         if (subcommand == "reload" || subcommand == "qa") {
-            if (!sender.hasPermission("arcgiveaways.admin")) {
+            if (!sender.hasPermission(ADMIN_PERMISSION)) {
                 sender.sendMessage(locale.render(MessageKey.NO_PERMISSION, sender))
                 return true
             }
@@ -86,7 +105,9 @@ class GiveawayCommand(
                     if (sender.hasPermission("arcgiveaways.start")) add("start")
                     addAll(listOf("join", "follow", "status", "cancel", "claim"))
                 }
-                if (sender.hasPermission("arcgiveaways.admin")) addAll(listOf("reload", "qa"))
+                if (sender.canViewAdmin()) add("admin")
+                if (sender.isLocalConsole()) add("debug")
+                if (sender.hasPermission(ADMIN_PERMISSION)) addAll(listOf("reload", "qa"))
             }
             return available.filter { it.startsWith(args[0], ignoreCase = true) }
         }
@@ -96,9 +117,18 @@ class GiveawayCommand(
         if (args.size == 2 && canParticipate && (args[0].equals("follow", true) || args[0].equals("tp", true))) {
             return service.activeRecords().map { it.displayId() }.filter { it.startsWith(args[1], true) }
         }
-        if (args.size == 2 && args[0].equals("qa", true) && sender.hasPermission("arcgiveaways.admin")) {
+        if (args.size == 2 && args[0].equals("qa", true) && sender.hasPermission(ADMIN_PERMISSION)) {
             return service.activeRecords().map { it.displayId() }.filter { it.startsWith(args[1], true) }
         }
         return emptyList()
+    }
+
+    private fun CommandSender.isLocalConsole() = this is ConsoleCommandSender && this !is RemoteConsoleCommandSender
+
+    private fun CommandSender.canViewAdmin() = isLocalConsole() ||
+        this is Player && isOnline && hasPermission(ADMIN_PERMISSION)
+
+    private companion object {
+        const val ADMIN_PERMISSION = "arcgiveaways.admin"
     }
 }
