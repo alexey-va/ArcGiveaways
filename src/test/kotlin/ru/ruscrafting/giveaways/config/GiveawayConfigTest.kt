@@ -10,14 +10,15 @@ import java.nio.file.Path
 
 class GiveawayConfigTest :
     StringSpec({
-        "tracked runtime profiles expose the exact server-id key" {
+        "tracked profiles use distinct server IDs and keep Lab outside live transfers" {
             val repositoryRoot = System.getProperty("ruscrafting.opsRoot")?.let(Path::of)
                 ?: throw TestAbortedException("RusCrafting ops checkout is not configured")
-            mapOf(
+            val live = mapOf(
                 "classic" to "spawn",
                 "classic_survival" to "survival",
                 "parkour" to "parkour",
-            ).forEach { (runtime, expected) ->
+            )
+            live.forEach { (runtime, expected) ->
                 val profile = repositoryRoot.resolve("$runtime/plugins/ArcGiveaways")
                 ConfigManager.clear()
                 // The spawn default must not hide a missing key in the tracked profile.
@@ -25,6 +26,8 @@ class GiveawayConfigTest :
                 ConfigManager.of(profile, "config.yml").stringOrNull("server-id") shouldBe expected
                 GiveawayConfig.load(profile).also { settings ->
                     settings.serverId shouldBe expected
+                    settings.allowedOrigins shouldBe live.values.toSet()
+                    settings.transferOnClick shouldBe true
                     settings.hostCooldownSeconds shouldBe 0
                     settings.hostHandoffSeconds shouldBe 45
                     settings.defaultLocale shouldBe "ru"
@@ -36,6 +39,14 @@ class GiveawayConfigTest :
                     settings.visualEffects.winner.fireworkCount shouldBe 18
                     settings.visualEffects.glow.enabled shouldBe true
                 }
+            }
+            ConfigManager.clear()
+            val lab = repositoryRoot.resolve("scripts/lab/plugin-configs/ArcGiveaways")
+            GiveawayConfig.load(lab).also { settings ->
+                settings.serverId shouldBe "lab"
+                settings.allowedOrigins shouldBe setOf("lab")
+                settings.transferOnClick shouldBe false
+                settings.importArcRedis shouldBe false
             }
             ConfigManager.clear()
         }
