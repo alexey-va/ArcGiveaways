@@ -1,7 +1,7 @@
 # Real Paper giveaway lifecycle tests
 
 The GitHub E2E job creates a disposable Redis 7.4 service on 127.0.0.1:6380
-with no password and runs `TEST_TIMEOUT=90000 ./gradlew plugwrightTest`.
+with no password and runs `TEST_TIMEOUT=90000 bash ../arc-core/.github/actions/paper-e2e/run.sh build/plugwright --shared-client plugwrightTest`.
 The synthetic configuration
 never imports ARC credentials. The shared Paper E2E action verifies and stages
 Paper 26.3 and the ARC providers in `build/paper-e2e/`.
