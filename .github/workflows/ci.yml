@@ -101,7 +101,7 @@ jobs:
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with: { distribution: temurin, java-version: "25" }
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
-      - uses: alexey-va/arc-core/.github/actions/paper-e2e@2613a0d44e2c3da0edb728d68b7e5e3794a5cf1f
+      - uses: alexey-va/arc-core/.github/actions/paper-e2e@9d700cfdd048af6d7301821454bd730b73ce4f90
       - name: Run ArcGiveaways on real Paper
         run: |
           bash "$PAPER_E2E_RUN" build/plugwright plugwrightTest

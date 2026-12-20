@@ -4,8 +4,8 @@ The GitHub E2E job creates a disposable Redis 7.4 service on 127.0.0.1:6380
 with no password and runs `TEST_TIMEOUT=90000 ./gradlew plugwrightTest`.
 The synthetic configuration
 never imports ARC credentials. The shared Paper E2E action verifies and stages
-Paper 26.3, the ARC providers and the protocol bridge in `build/paper-e2e/`.
-Plugwright 2.0.4 and Node 22.14.0 drive a 26.1 client through ViaBackwards.
+Paper 26.3 and the ARC providers in `build/paper-e2e/`.
+Plugwright 2.0.4 and Node 22.14.0 drive a native 26.3 client (protocol 777).
 Paper binds to 127.0.0.1:25565 and recreates its data in `build/plugwright`.
 
 The scenario checks that both a regular player and an operator need an explicit

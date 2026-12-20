@@ -27,8 +27,6 @@ plugwright {
         url("https://cdn.modrinth.com/data/Vebnzrzj/versions/OrIs0S6b/LuckPerms-Bukkit-5.5.17.jar")
     }
     writeFiles {
-        file("plugins/ViaVersion.jar", rootProject.file("build/paper-e2e/ViaVersion.jar"))
-        file("plugins/ViaBackwards.jar", rootProject.file("build/paper-e2e/ViaBackwards.jar"))
         file("plugins/PacketEvents.jar", rootProject.file("build/paper-e2e/PacketEvents.jar"))
         file("server.properties", projectDir.resolve("src/test/e2e/fixtures/server.properties"))
         file("plugins/ARC.jar", rootProject.file("build/paper-e2e/ARC.jar"))
@@ -42,7 +40,6 @@ plugwright {
 
 tasks.named<me.drownek.plugwright.PlugwrightTestTask>("plugwrightTest") {
     serverJarPath.set(rootProject.file("build/paper-e2e/paper.jar").absolutePath)
-    minecraftVersion.set("26.1") // ViaBackwards translates the pinned Mineflayer protocol.
 }
 
 repositories {
