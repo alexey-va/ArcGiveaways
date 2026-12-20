@@ -18,10 +18,12 @@ class GiveawayConfigTest :
                 "classic_survival" to "survival",
                 "parkour" to "parkour",
             ).forEach { (runtime, expected) ->
-                val profile = repositoryRoot.resolve("$runtime/plugins/ArcGiveaways/config.yml")
-                Files.readAllLines(profile).first() shouldBe "server-id: $expected"
+                val profile = repositoryRoot.resolve("$runtime/plugins/ArcGiveaways")
                 ConfigManager.clear()
-                GiveawayConfig.load(profile.parent).also { settings ->
+                // The spawn default must not hide a missing key in the tracked profile.
+                Files.isRegularFile(profile.resolve("config.yml")) shouldBe true
+                ConfigManager.of(profile, "config.yml").stringOrNull("server-id") shouldBe expected
+                GiveawayConfig.load(profile).also { settings ->
                     settings.serverId shouldBe expected
                     settings.hostCooldownSeconds shouldBe 0
                     settings.hostHandoffSeconds shouldBe 45
